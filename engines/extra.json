@@ -1,0 +1,95 @@
+[
+  {
+    "id": "fruit",
+    "name": "Fruit 2.1",
+    "kind": "uci",
+    "license": "GPL-2.0-or-later",
+    "source": "https://github.com/Warpten/Fruit-2.1",
+    "worker": "engines/fruit/worker.js",
+    "options": {
+      "Hash": 16
+    },
+    "multipv": false,
+    "hasLevels": false,
+    "note": "Famous engine from 2005, calm and positional",
+    "files": [
+      {
+        "path": "engines/fruit/fruit.wasm",
+        "bytes": 155948
+      }
+    ],
+    "stop": false,
+    "maxMoveTimeMs": 1000
+  },
+  {
+    "id": "toga",
+    "name": "Toga II 4.01",
+    "kind": "uci",
+    "license": "GPL-2.0-or-later",
+    "source": "https://github.com/bcm314/TogaII",
+    "worker": "engines/toga/worker.js",
+    "options": {
+      "Hash": 16
+    },
+    "multipv": true,
+    "hasLevels": false,
+    "note": "Built on Fruit, sharper and stronger",
+    "files": [
+      {
+        "path": "engines/toga/toga.wasm",
+        "bytes": 174022
+      }
+    ],
+    "stop": false,
+    "maxMoveTimeMs": 1000
+  },
+  {
+    "id": "sf10",
+    "name": "Stockfish 10 classic",
+    "kind": "uci",
+    "license": "GPL-3.0-or-later",
+    "source": "https://github.com/niklasf/stockfish.js",
+    "worker": "engines/sf10/worker.js",
+    "options": {
+      "Hash": 16
+    },
+    "multipv": true,
+    "hasLevels": false,
+    "note": "Stockfish from before neural nets, very strong, older style",
+    "files": [
+      {
+        "path": "engines/sf10/stockfish.wasm.js",
+        "bytes": 96597
+      },
+      {
+        "path": "engines/sf10/stockfish.wasm",
+        "bytes": 558861
+      }
+    ],
+    "stop": true
+  },
+  {
+    "id": "lc0",
+    "name": "Leela (human net)",
+    "kind": "uci",
+    "license": "GPL-3.0-or-later",
+    "source": "https://github.com/LeelaChessZero/lc0/tree/v0.30.0",
+    "worker": "engines/lc0/worker.js",
+    "options": {},
+    "multipv": true,
+    "hasLevels": false,
+    "note": "Leela with a net trained on 1900 players, natural moves, weak tactics",
+    "files": [
+      {
+        "path": "engines/lc0/lc0.wasm",
+        "bytes": 940793
+      },
+      {
+        "path": "engines/lc0/maia-1900.bin",
+        "bytes": 1738564
+      }
+    ],
+    "stop": false,
+    "maxMoveTimeMs": 1000
+  }
+]

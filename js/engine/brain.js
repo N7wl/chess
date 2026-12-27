@@ -1,0 +1,815 @@
+// Think-ahead, safety and move choice. Pure logic, runs in the browser and in Node.
+//
+// The table holds raw Stockfish lines for positions where the user is to move. The shown moves are picked
+// from those lines when an entry is stored, so the net can come in later without a new search.
+// Nothing ever waits for the net. Stockfish answers first and the entry is re-ordered when the net is done.
+// A higher `priority` number is searched sooner by the pool.
+//
+// Who orders the user's moves is the chooser: a net, a UCI engine from `proposers` (docs/ENGINES.md) or the
+// tiny engine on the page. All three give a short ranked list per position through policy(). Stockfish still
+// checks and scores every shown move, and each move says who proposed it in `by`.
+import { Chess } from '../core/chess.js';
+import { lookup as bookLookup } from './book.js';
+import { search as miniSearch } from './mini/index.js';
+import { rankMoves } from './likely.js';
+import { quickSafe } from './safety.js';
+
+// Depths are tuned for two single-thread workers on a phone (about 100 to 200 thousand nodes a second each).
+const DEFAULTS = {
+  quickDepth: 5, // first think-ahead pass, covers every bot move in well under a second
+  tableDepth: 8, // second pass
+  deepDepth: 11, // third pass, for a slow bot
+  fastDepth: 8, // first full answer when the table had nothing
+  refineDepth: 14, // final answer on the user's turn
+  entryMs: 400, // limit for one think-ahead search
+  deepMs: 800,
+  refineMs: 1500,
+  multipv: 4,
+  shown: 3,
+  minHumanP: 0.03,
+  extraMoves: 3, // at most this many net moves outside Stockfish's list get their own check
+  extraP: 0.06,
+  balancedMargin: 30,
+  orderWaitMs: 15, // short grace for the net's order of the bot's moves, then simple rules decide
+  policyWaitMs: 300, // only for lines()
+  netSliceMs: 120, // batches are sized so that the net is free again after about this long
+  policyBatch: 8,
+  agreeTop: 3, // 'agree' wants a move among this many first choices of the net
+  agreeP: 0.1, // with at least this share
+  agreeMargin: 40, // and this close to Stockfish's best move
+  miniMs: 6,
+  instantMs: 10, // whole budget of the first answer without Stockfish
+  aheadMoves: 3, // while the user thinks, look past this many of the suggested moves
+  aheadDeep: 12, // bot replies per suggested move that also get the second pass
+  aheadHuman: 4,
+  lineReplies: 4,
+  maxEntries: 4000,
+};
+const HELPERS = { book: bookLookup, mini: miniSearch, likely: rankMoves, quickSafe };
+const PRIO = { now: 100, refine: 80, lines: 70, table: 60, extra: 41, second: 40, deep: 30, ahead: 10 };
+/** Ids the brain knows by itself. Any other id is a net from netEngines or a UCI engine from proposers. */
+export const MODES = ['stockfish', 'balanced', 'agree', 'instant'];
+const INSTANT = 'instant';
+const RANK_P = [0.6, 0.25, 0.15];
+
+/** Position part of a FEN, without the move counters. */
+export function posKey(fen) {
+  let spaces = 0;
+  for (let i = 0; i < fen.length; i++) {
+    if (fen.charCodeAt(i) === 32 && ++spaces === 4) return fen.slice(0, i);
+  }
+  return fen;
+}
+
+/** One number for ordering. Any mate beats any centipawn score. */
+export function scoreOf(s) {
+  if (s.mate != null) return s.mate > 0 ? 100000 - s.mate : -100000 - s.mate;
+  return s.cp ?? 0;
+}
+
+/** How many centipawns below the best move a shown move may be. Always under one pawn. */
+export function dropLimit(level) {
+  return 90 - 50 * Math.min(1, Math.max(0, level ?? 0.5));
+}
+
+export function isSafe(s, best, level) {
+  const v = scoreOf(s);
+  const b = scoreOf(best);
+  if (v >= b) return true;
+  if (s.mate != null && s.mate <= 0) return false; // walks into mate, or into a quicker one
+  if (best.mate != null && best.mate > 0) return s.mate > 0 || s.cp >= 500; // slower win is still a win
+  if (best.mate != null) return true;
+  return b - v <= dropLimit(level);
+}
+
+/** Balanced mode. Is this move about as strong as the best one? */
+export function isClose(s, best, margin) {
+  if (best.mate != null && best.mate > 0) return s.mate > 0 && s.mate <= best.mate + 1;
+  if (best.mate != null || s.mate != null) return scoreOf(s) >= scoreOf(best);
+  return best.cp - s.cp <= margin;
+}
+
+/**
+ * Pick the shown moves.
+ * lines are Stockfish lines from the user's side, policy is the net's list or null.
+ * mode 'net' is the net's order over the safe moves, 'stockfish' is Stockfish's order,
+ * 'balanced' is the net's order over the moves close to the best one, then Stockfish's order.
+ * 'agree' shows only the moves of agreeLines(), and Stockfish's best move alone when there is none.
+ */
+export function chooseMoves({
+  lines, policy, level, sanOf, shown = 3, minP = 0.03, keepUci, mode = policy ? 'net' : 'stockfish', margin = 30,
+  agree,
+}) {
+  const known = lines.filter((l) => sanOf.has(l.uci) && (l.cp != null || l.mate != null))
+    .sort((a, b) => scoreOf(b) - scoreOf(a));
+  if (!known.length) return [];
+  const best = known[0];
+  const pOf = new Map((policy ?? []).map((m) => [m.uci, m.p]));
+  const safe = known.filter((l) => isSafe(l, best, level));
+  const p = (l) => ((pOf.get(l.uci) ?? 0) >= minP ? pOf.get(l.uci) : 0);
+  if (mode === 'agree') {
+    const both = agreeLines(safe, best, policy, agree);
+    safe.length = 0;
+    safe.push(...(both.length ? both : [best]));
+  } else if (policy?.length && mode !== 'stockfish') {
+    // Moves the net hardly considers come last, in Stockfish's order.
+    const rank = mode === 'balanced' ? (l) => (isClose(l, best, margin) ? 1 + p(l) : 0) : p;
+    safe.sort((a, b) => rank(b) - rank(a) || scoreOf(b) - scoreOf(a));
+  } else if (keepUci) {
+    // Do not flip the highlighted move over a few centipawns of search noise.
+    const i = safe.findIndex((l) => l.uci === keepUci);
+    if (i > 0 && scoreOf(best) - scoreOf(safe[i]) <= 15) safe.unshift(...safe.splice(i, 1));
+  }
+  return safe.slice(0, shown).map((l) => {
+    const m = { uci: l.uci, san: sanOf.get(l.uci), pv: l.pv?.length ? [...l.pv] : [l.uci], agree: [], safe: true };
+    if (l.mate != null) m.mate = l.mate; else m.cp = l.cp;
+    if (pOf.has(l.uci)) m.humanP = pOf.get(l.uci);
+    return m;
+  });
+}
+
+/**
+ * The lines that the net ranks high and Stockfish likes too, the net's favourite first.
+ * lines are safe lines, best is Stockfish's best one.
+ */
+export function agreeLines(lines, best, policy, { top = 3, minP = 0.1, margin = 40 } = {}) {
+  const liked = new Map((policy ?? []).slice(0, top).filter((m) => m.p >= minP).map((m) => [m.uci, m.p]));
+  return lines.filter((l) => liked.has(l.uci) && isClose(l, best, margin))
+    .sort((a, b) => liked.get(b.uci) - liked.get(a.uci) || scoreOf(b) - scoreOf(a));
+}
+
+const squareName = (i) => 'abcdefgh'[i & 7] + (8 - (i >> 4));
+
+/**
+ * Every legal move as { uci, san, after }. The verbose list of chess.js builds two FENs and more for each move,
+ * which is slow on a phone, so this uses the internal generator (present in chess.js 1.x) when it is there.
+ */
+export function listMoves(fen) {
+  const c = new Chess(fen);
+  if (!c._moves || !c._moveToSan || !c._makeMove || !c._undoMove) {
+    return c.moves({ verbose: true }).map((m) => ({ uci: m.from + m.to + (m.promotion ?? ''), san: m.san, after: m.after }));
+  }
+  const all = c._moves({ legal: true });
+  return all.map((m) => {
+    const san = c._moveToSan(m, all);
+    c._makeMove(m);
+    const after = c.fen();
+    c._undoMove();
+    return { uci: squareName(m.from) + squareName(m.to) + (m.promotion ?? ''), san, after };
+  });
+}
+
+/** SAN for a few moves, without working out the rest. Moves that are not legal are left out. */
+function sanFor(fen, ucis, out = new Map()) {
+  const todo = ucis.filter((u) => !out.has(u));
+  if (!todo.length) return out;
+  const c = new Chess(fen);
+  if (!c._moves || !c._moveToSan) {
+    for (const m of listMoves(fen)) if (todo.includes(m.uci)) out.set(m.uci, m.san);
+    return out;
+  }
+  const all = c._moves({ legal: true });
+  for (const m of all) {
+    const u = squareName(m.from) + squareName(m.to) + (m.promotion ?? '');
+    if (todo.includes(u)) out.set(u, c._moveToSan(m, all));
+  }
+  return out;
+}
+
+const score = (s) => (s?.mate != null ? { mate: s.mate } : s?.cp != null ? { cp: s.cp } : {});
+const colour = (c) => (c === 'black' || c === 'b' ? 'b' : 'w');
+const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms, null); t.unref?.(); });
+const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c) ? c.map((e) => [e.id, e]) : Object.entries(c));
+
+/**
+ * helpers can replace or switch off (null) the small modules: { book, mini, likely, quickSafe }.
+ * engineId 'stockfish', 'balanced', 'agree' and 'instant' are always there (MODES). Any other id is a net from
+ * netEngines or a UCI engine from proposers. Both collections are read live, engines come and go while the app runs.
+ */
+export function createBrain({ sfPool, netEngines, proposers, now = () => performance.now(), options, helpers } = {}) {
+  const opt = { ...DEFAULTS, ...options };
+  const help = { ...HELPERS, ...helpers };
+  const listeners = { suggestion: new Set(), stats: new Set() };
+  const table = new Map(); // key -> entry
+  const noMoves = new Set(); // keys where the game is over
+  const tasks = new Set();
+  const solving = new Map(); // key -> running solve task
+  let lists = new Map(); // key -> legal moves of a bot position
+  let lanes = new Map(); // net id -> { cache, pending }
+  const netBusy = new Set();
+  const netMs = new Map(); // engine -> ms per position
+  let settings = { engineId: 'stockfish', level: 0.5 };
+  let gen = 0; // goes up when the settings change, entries then pick their moves again
+  let cur = null; // { fen, key, myTurn, t0 }
+  let coverage;
+  let refreshStats = null;
+  let lookupMs = 0;
+  let disposed = false;
+
+  const emit = (type, data) => {
+    for (const cb of listeners[type]) {
+      try { cb(data); } catch (e) { console.error(e); }
+    }
+  };
+
+  // ---- nets. Engines may be added while the app runs, so this looks at the live collection each time.
+
+  const nets = () => collection(netEngines);
+  const net = (id) => nets().find(([k]) => k === id)?.[1] ?? null;
+
+  // The tiny engine as a chooser. One position per turn of the event loop, so camera frames get in between.
+  const mini = help.mini && {
+    id: INSTANT,
+    ready: Promise.resolve(),
+    async policy(fens) {
+      const out = [];
+      for (const fen of fens) {
+        await sleep(0);
+        try {
+          const { lines } = help.mini(fen, { depth: 4, timeMs: opt.miniMs, multipv: RANK_P.length });
+          out.push(lines.slice(0, RANK_P.length).map((l, i) => ({ uci: l.uci, p: RANK_P[i] })));
+        } catch { out.push([]); }
+      }
+      return out;
+    },
+  };
+  /** Anything that can rank moves: a net, a UCI engine or the tiny engine. */
+  const provider = (id) => (id === INSTANT ? mini || null : net(id) ?? collection(proposers).find(([k]) => k === id)?.[1] ?? null);
+
+  /** The net that gives humanP and the order of the bot's moves. */
+  function guide() {
+    const all = nets();
+    return (all.find(([k]) => k === settings.engineId) ?? all.find(([k]) => k === 'maia') ?? all[0])?.[0] ?? null;
+  }
+  function mode() {
+    const id = settings.engineId;
+    if (id === 'stockfish') return 'stockfish';
+    if (id === 'balanced' || id === 'agree') return id;
+    return provider(id) ? 'net' : 'stockfish'; // an engine that is not loaded (yet) leaves the choice to Stockfish
+  }
+  /** Who orders the user's moves. null means Stockfish alone. */
+  function chooser() {
+    const m = mode();
+    if (m === 'stockfish') return null;
+    return m === 'net' ? settings.engineId : guide();
+  }
+  const agreeOpt = () => ({ top: opt.agreeTop, minP: opt.agreeP, margin: opt.agreeMargin });
+
+  function lane(id) {
+    if (!lanes.has(id)) lanes.set(id, { id, cache: new Map(), pending: new Map(), deep: new Set() });
+    return lanes.get(id);
+  }
+  const policyOf = (id, key) => (id ? lanes.get(id)?.cache.get(key) : null) ?? null;
+
+  /**
+   * Ask a net or an engine about a position. Resolves to its list, or null when it failed or is no longer wanted.
+   * deep asks an engine that can think longer (engine.deep) once more, for the position on the board.
+   */
+  function want(id, fen, priority, deep = false) {
+    const engine = id ? provider(id) : null;
+    if (!engine || disposed) return Promise.resolve(null);
+    const l = lane(id);
+    const key = posKey(fen);
+    const again = deep && !!engine.deep && !l.deep.has(key);
+    if (l.cache.has(key) && !again) return Promise.resolve(l.cache.get(key));
+    let item = l.pending.get(key);
+    if (!item) {
+      item = { key, fen, priority, deep: again };
+      item.promise = new Promise((r) => { item.resolve = r; });
+      l.pending.set(key, item);
+    }
+    item.deep ||= again;
+    item.priority = Math.max(item.priority, priority);
+    queueMicrotask(() => pumpNet(l));
+    return item.promise;
+  }
+
+  // One batch at a time, so a new position never waits behind a long row of old ones.
+  async function pumpNet(l) {
+    const engine = provider(l.id);
+    if (!engine || disposed || lanes.get(l.id) !== l || !l.pending.size || netBusy.has(engine)) return;
+    netBusy.add(engine);
+    let batch = [];
+    let out = [];
+    try {
+      await engine.ready;
+      const waiting = [...l.pending.values()].sort((a, b) => b.priority - a.priority);
+      const size = Math.max(1, Math.min(opt.policyBatch, Math.floor(opt.netSliceMs / (netMs.get(engine) ?? opt.netSliceMs / 2))));
+      const first = waiting[0];
+      batch = first && (first.priority >= PRIO.now || first.deep) ? [first] : waiting.filter((x) => !x.deep).slice(0, size);
+      if (batch.length) {
+        const t = now();
+        const deep = !!batch[0].deep;
+        out = await engine.policy(batch.map((x) => x.fen), { level: settings.level, deep, priority: batch[0].priority, waiting: waiting.length });
+        if (!deep && out?.every((o) => o)) netMs.set(engine, Math.max(0.1, (now() - t) / batch.length));
+      }
+    } catch { /* without the net Stockfish decides alone */
+      if (!batch.length) batch = [...l.pending.values()];
+    }
+    netBusy.delete(engine);
+    if (disposed) return;
+    if (provider(l.id) !== engine) {
+      // The engine was shut down while it worked. Nothing is remembered, a later engine asks again.
+      for (const x of batch) { if (l.pending.get(x.key) === x) l.pending.delete(x.key); x.resolve(null); }
+      for (const next of lanes.values()) pumpNet(next);
+      return;
+    }
+    if (lanes.get(l.id) === l) {
+      if (l.cache.size > opt.maxEntries) { l.cache.clear(); l.deep.clear(); }
+      batch.forEach((x, i) => {
+        // The question was dropped (drop). Whoever still waits for this position stays in line and is asked again.
+        if (out?.[i] === null) return;
+        const other = l.pending.get(x.key);
+        l.pending.delete(x.key);
+        if (other && other !== x) batch.push(other); // asked again while this one ran, the same answer serves both
+        const got = out?.[i]?.length ? out[i] : null;
+        if (x.deep) {
+          l.deep.add(x.key);
+          if (!got && l.cache.get(x.key)) return; // the longer look gave nothing, the first answer stays
+        }
+        l.cache.set(x.key, got);
+        if (got) onPolicy(l.id, x);
+      });
+    }
+    for (const x of batch) x.resolve(lanes.get(l.id) === l ? l.cache.get(x.key) ?? null : null);
+    for (const next of lanes.values()) pumpNet(next);
+  }
+
+  function onPolicy(id, { key }) {
+    const entry = table.get(key);
+    if (!entry) return;
+    if (id === chooser() && missing(entry.lines, key, entry.tried).length) addNetMoves(entry);
+    else if (cur?.key === key && cur.myTurn) publish(entry, 'refined');
+    else pick(entry);
+    refreshStats?.();
+  }
+
+  // ---- Stockfish
+
+  // A task groups engine jobs so they can be dropped together. A cancelled wait gives null,
+  // whatever the pool does with a cancelled promise.
+  function createTask(key) {
+    const jobs = new Set();
+    let stop;
+    const stopped = new Promise((r) => { stop = r; });
+    const task = {
+      key, cancelled: false, asked: 0,
+      async search(fen, o) {
+        if (task.cancelled || disposed) return null;
+        let job;
+        try {
+          job = sfPool.analyse(fen, o);
+          jobs.add(job);
+          return await Promise.race([job.promise, stopped]);
+        } catch { return null; } finally { jobs.delete(job); }
+      },
+      cancel() {
+        if (task.cancelled) return;
+        task.cancelled = true;
+        tasks.delete(task);
+        if (solving.get(key) === task) solving.delete(key);
+        for (const j of jobs) j.cancel();
+        stop(null);
+      },
+      end() { tasks.delete(task); if (solving.get(key) === task) solving.delete(key); },
+    };
+    tasks.add(task);
+    return task;
+  }
+
+  /** Moves the chooser likes that Stockfish has not scored in these lines. */
+  function missing(lines, key, tried) {
+    const pol = policyOf(chooser(), key);
+    if (!pol) return [];
+    return pol.slice(0, opt.extraMoves)
+      .filter((m) => m.p >= opt.extraP && !tried?.has(m.uci) && !lines.some((l) => l.uci === m.uci)).map((m) => m.uci);
+  }
+
+  /** Work out the user's answer in a position where the user is to move. Gives a table entry or null. */
+  function solve(fen, o) {
+    const key = posKey(fen);
+    const have = table.get(key);
+    if (have && have.asked >= o.depth) return Promise.resolve(have);
+    const running = solving.get(key);
+    if (running && running.asked >= o.depth) {
+      // The same search may be waiting far back in the queue, from when it was only a guess.
+      if (running.priority >= o.priority - 1) return running.promise;
+      running.cancel();
+    }
+    const task = createTask(key);
+    task.asked = o.depth;
+    task.priority = o.priority;
+    solving.set(key, task);
+    task.promise = runSolve(task, fen, key, o)
+      .catch((e) => { console.error(e); return null; })
+      .finally(() => task.end());
+    return task.promise;
+  }
+
+  async function runSolve(task, fen, key, { depth, priority, movetime = opt.entryMs, direct = false, onUpdate }) {
+    const main = await task.search(fen, { multipv: opt.multipv, depth, movetime, priority, onUpdate });
+    if (task.cancelled || !main) return null;
+    if (!main.lines?.length) { if (!main.depth) noMoves.add(key); return null; }
+    let lines = main.lines;
+    const extra = missing(lines, key);
+    if (extra.length) {
+      const more = await task.search(fen, { multipv: extra.length, depth, movetime, searchmoves: extra, priority });
+      if (task.cancelled) return null;
+      if (more?.lines) lines = lines.concat(more.lines.filter((l) => extra.includes(l.uci)));
+    }
+    task.end();
+    return store({ key, fen, lines, asked: depth, depth: main.depth ?? depth, direct });
+  }
+
+  /**
+   * The chooser's moves came in after Stockfish, or another engine was picked. Check its moves too, at the
+   * same depth, then pick again. Each move is asked once per entry.
+   */
+  async function addNetMoves(entry) {
+    const { key, fen } = entry;
+    const extra = missing(entry.lines, key, entry.tried);
+    if (!extra.length || entry.adding) return;
+    entry.adding = true;
+    entry.tried ??= new Set();
+    for (const u of extra) entry.tried.add(u);
+    const isNow = cur?.key === key && cur.myTurn;
+    const task = createTask(key);
+    const more = await task.search(fen, {
+      multipv: extra.length, depth: entry.asked, movetime: opt.entryMs, searchmoves: extra,
+      priority: isNow ? PRIO.now : PRIO.extra,
+    });
+    task.end();
+    entry.adding = false;
+    if (task.cancelled || !more?.lines) { for (const u of extra) entry.tried.delete(u); return; } // dropped, not answered
+    if (table.get(key) !== entry) return;
+    entry.lines = entry.lines.concat(more.lines.filter((l) => extra.includes(l.uci)));
+    entry.gen = -1;
+    if (cur?.key === key && cur.myTurn) publish(entry, 'refined'); else pick(entry);
+    addNetMoves(entry); // the chooser may have changed meanwhile
+  }
+  /** After another engine was picked: its favourites may be known already, but not yet checked. */
+  const topUp = (entry) => { if (entry && !entry.adding && missing(entry.lines, entry.key, entry.tried).length) addNetMoves(entry); };
+
+  function store(entry) {
+    const old = table.get(entry.key);
+    if (old && old.asked >= entry.asked) return old;
+    entry.san = old?.san ?? new Map();
+    entry.moves = old?.moves;
+    entry.best = score([...entry.lines].sort((a, b) => scoreOf(b) - scoreOf(a))[0]);
+    pick(entry);
+    if (!entry.moves.length) return null;
+    table.delete(entry.key);
+    table.set(entry.key, entry);
+    if (table.size > opt.maxEntries) table.delete(table.keys().next().value);
+    return entry;
+  }
+
+  /** Choose the shown moves of an entry from its lines and what the nets and engines know by now. */
+  function pick(entry) {
+    const id = chooser();
+    const how = mode();
+    const pol = policyOf(id, entry.key);
+    sanFor(entry.fen, entry.lines.map((l) => l.uci), entry.san);
+    const top = [...entry.lines].sort((a, b) => scoreOf(b) - scoreOf(a))[0];
+    entry.moves = chooseMoves({
+      lines: entry.lines, policy: pol, level: settings.level, sanOf: entry.san, shown: opt.shown,
+      minP: opt.minHumanP, keepUci: entry.moves?.[0]?.uci, mode: how, margin: opt.balancedMargin, agree: agreeOpt(),
+    });
+    // Who proposed each move. A move that only Stockfish's order put on the list is Stockfish's.
+    const pOf = new Map((pol ?? []).map((m) => [m.uci, m.p]));
+    const lineOf = (m) => entry.lines.find((l) => l.uci === m.uci);
+    const both = how === 'agree' && pol
+      ? new Set(agreeLines(entry.lines.filter((l) => entry.moves.some((m) => m.uci === l.uci)), top, pol, agreeOpt()).map((l) => l.uci))
+      : null;
+    const fromChooser = (m) => {
+      if (!id || (pOf.get(m.uci) ?? 0) < opt.minHumanP) return false;
+      if (how === 'agree') return both.has(m.uci);
+      return how !== 'balanced' || isClose(lineOf(m), top, opt.balancedMargin);
+    };
+    stamp(entry.moves, entry.key, id, fromChooser);
+    for (const m of entry.moves) {
+      if (both?.has(m.uci)) { m.agree.push('stockfish', id); continue; }
+      if (settings.engineId !== 'stockfish' && m.uci === top.uci) m.agree.push('stockfish');
+      for (const [other] of nets()) {
+        if (other !== settings.engineId && policyOf(other, entry.key)?.[0]?.uci === m.uci) m.agree.push(other);
+      }
+    }
+    entry.gen = gen;
+    return entry;
+  }
+
+  /** Mark who proposed each move, and take humanP from the human net only (a UCI engine has no real shares). */
+  function stamp(moves, key, id, fromChooser, other = 'stockfish') {
+    const g = guide();
+    const human = g && g !== id ? new Map((policyOf(g, key) ?? []).map((m) => [m.uci, m.p])) : null;
+    for (const m of moves) {
+      m.by = fromChooser(m) ? id : other;
+      if (g === id) continue;
+      delete m.humanP;
+      if (human?.has(m.uci)) m.humanP = human.get(m.uci);
+    }
+  }
+
+  // ---- answers
+
+  const suggestion = (moves, stage, t0) => ({
+    fen: cur.fen, stage, moves, engine: settings.engineId, ...(coverage == null ? {} : { coverage }), tMs: now() - t0,
+  });
+
+  /** Send an entry for the position on the board. */
+  function publish(entry, stage) {
+    pick(entry);
+    if (entry.moves.length) emit('suggestion', suggestion(entry.moves, stage, cur.t0));
+  }
+
+  /** A first answer from the book and the tiny engine, a few ms, no worker needed. */
+  function instant(pos) {
+    if (!help.mini) return null;
+    const t0 = now();
+    const booked = help.book?.(pos.fen) ?? [];
+    const { lines } = help.mini(pos.fen, { depth: booked.length ? 1 : 4, timeMs: opt.miniMs, multipv: booked.length ? 99 : 6 });
+    const id = chooser();
+    const pol = policyOf(id, pos.key);
+    let list = lines;
+    let policy = pol;
+    if (booked.length) {
+      list = lines.filter((l) => booked.some((b) => b.uci === l.uci));
+      const sum = booked.reduce((a, b) => a + b.weight, 0);
+      if (!pol) policy = booked.map((b) => ({ uci: b.uci, p: b.weight / sum }));
+    }
+    const sanOf = sanFor(pos.fen, list.map((l) => l.uci));
+    let moves = chooseMoves({
+      // Book moves are sound whatever the tiny engine thinks of them.
+      lines: list, policy, level: settings.level, sanOf, shown: 6, minP: opt.minHumanP, mode: booked.length || pol ? 'net' : 'stockfish',
+    });
+    if (!booked.length && help.quickSafe) {
+      const ok = [];
+      for (const m of moves) {
+        if (ok.length >= opt.shown || (ok.length && now() - t0 > opt.instantMs)) break;
+        if (m.mate > 0 || help.quickSafe(pos.fen, m.uci).safe) ok.push(m);
+      }
+      moves = ok;
+    }
+    if (!pol) for (const m of moves) delete m.humanP; // the book's weights are not the net's
+    moves = moves.slice(0, opt.shown);
+    stamp(moves, pos.key, id, (m) => !!pol && pol.some((x) => x.uci === m.uci && x.p >= opt.minHumanP), INSTANT);
+    return moves;
+  }
+
+  // ---- think-ahead
+
+  function movesOf(fen) {
+    const key = posKey(fen);
+    if (!lists.has(key)) {
+      if (lists.size > 50) lists = new Map();
+      lists.set(key, listMoves(fen).map((m) => ({ ...m, key: posKey(m.after), w: 0 })));
+    }
+    return lists.get(key);
+  }
+
+  /** Sort the bot's moves, most likely first. The net's order wins over the simple rules. */
+  function order(fen, list) {
+    const pol = policyOf(guide(), posKey(fen));
+    let from = pol;
+    if (!from) { try { from = help.likely?.(fen); } catch { /* keep the order */ } }
+    const p = new Map((from ?? []).map((m) => [m.uci, m.p]));
+    for (const m of list) { m.w = p.get(m.uci) ?? 0; if (pol) m.p = m.w; }
+    list.sort((a, b) => b.w - a.w);
+    return !!pol;
+  }
+
+  const over = (m) => m.san.endsWith('#') || noMoves.has(m.key);
+  const isDone = (m, depth) => over(m) || (table.get(m.key)?.asked ?? 0) >= depth;
+
+  /** Answer the bot moves in fen. Stops as soon as `live` says so. passes: [{ depth, priority, movetime, limit }] */
+  async function thinkAhead(fen, live, passes, { report = false, human = Infinity } = {}) {
+    const t0 = now();
+    const list = [...movesOf(fen)];
+    const id = guide(); // orders the bot's moves
+    const ch = chooser(); // orders the user's answers
+    const base = passes[0].priority;
+    const asked = want(id, fen, base + 5);
+    if (id && !policyOf(id, posKey(fen))) await Promise.race([asked, sleep(opt.orderWaitMs)]);
+    if (!live()) return;
+    let fromNet = order(fen, list);
+    const reorder = () => { if (!fromNet && policyOf(id, posKey(fen))) fromNet = order(fen, list); };
+    for (const m of list) topUp(table.get(m.key));
+    const total = list.length;
+    let first = null;
+    if (report) {
+      refreshStats = () => {
+        if (!live()) return;
+        const count = (depth) => list.filter((m) => isDone(m, depth)).length;
+        const covered = count(1);
+        coverage = total ? covered / total : 1;
+        if (coverage === 1) first ??= now() - t0;
+        emit('stats', {
+          fen, covered, total, coverage, good: count(opt.tableDepth), deep: count(opt.deepDepth),
+          human: list.filter((m) => over(m) || policyOf(ch ?? id, m.key)).length, engine: ch ?? 'stockfish',
+          tableSize: table.size, thinkMs: now() - t0, coveredMs: first, lookupMs,
+        });
+      };
+      refreshStats();
+    }
+    // Most likely bot move first. A slow engine covers what it can, Stockfish alone answers the rest.
+    const askNet = () => list.slice(0, human).forEach((m, i) => {
+      if (over(m)) return;
+      want(ch, m.after, base - (i + 1) / 1000);
+      if (id && id !== ch) want(id, m.after, base - 1 - (i + 1) / 1000);
+    });
+    if (ch) asked.then(() => { if (live()) { reorder(); askNet(); } });
+    for (const { depth, priority, movetime, limit = Infinity } of passes) {
+      const taken = new Set();
+      const worker = async () => {
+        while (live()) {
+          reorder();
+          const i = list.findIndex((m, k) => k < limit && !taken.has(m) && !isDone(m, depth));
+          if (i < 0) return;
+          taken.add(list[i]);
+          await solve(list[i].after, { depth, movetime, priority: priority - i / 1000 });
+          if (report) refreshStats?.();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.max(1, sfPool.size || 1) }, worker));
+      if (!live()) return;
+    }
+  }
+
+  async function work(pos) {
+    const live = () => !disposed && cur === pos;
+    if (!live()) return;
+    if (pos.myTurn) {
+      // The first answer goes out before any other work.
+      const have = table.get(pos.key);
+      if (!have) {
+        const moves = instant(pos);
+        if (moves?.length) emit('suggestion', suggestion(moves, 'fast', pos.t0));
+      } else if (pos.announce) publish(have, 'table');
+      if (!live()) return;
+      topUp(have);
+    }
+    // Drop running searches and net questions that the new position cannot use.
+    const useful = new Set([pos.key]);
+    if (!pos.myTurn) for (const m of movesOf(pos.fen)) useful.add(m.key);
+    for (const t of [...tasks]) if (!useful.has(t.key)) t.cancel();
+    for (const l of lanes.values()) {
+      for (const x of [...l.pending.values()]) if (!useful.has(x.key)) { l.pending.delete(x.key); x.resolve(null); }
+    }
+    // A UCI engine is told too, so that it is free for the new position at once.
+    for (const [, e] of collection(proposers)) {
+      try { e.drop?.((fen) => useful.has(posKey(fen))); } catch { /* an engine that is going away */ }
+    }
+    if (new Chess(pos.fen).isGameOver()) return;
+
+    if (!pos.myTurn) {
+      return thinkAhead(pos.fen, live, [
+        { depth: opt.quickDepth, priority: PRIO.table, movetime: opt.entryMs },
+        { depth: opt.tableDepth, priority: PRIO.second, movetime: opt.entryMs },
+        { depth: opt.deepDepth, priority: PRIO.deep, movetime: opt.deepMs },
+      ], { report: true });
+    }
+
+    const ch = chooser();
+    const first = want(ch, pos.fen, PRIO.now);
+    if (guide() !== ch) want(guide(), pos.fen, PRIO.now - 1);
+    // An engine that can think longer looks at the position on the board once more, beside Stockfish.
+    if (provider(ch)?.deep) first.then(() => { if (live()) want(ch, pos.fen, PRIO.refine, true); });
+    if ((table.get(pos.key)?.asked ?? 0) < opt.fastDepth) {
+      const quick = await solve(pos.fen, {
+        depth: opt.fastDepth, priority: PRIO.now, direct: true,
+        // Show the first shallow result at once, the rest of this search follows soon.
+        onUpdate: (u) => {
+          if (!live() || u.depth < opt.quickDepth || table.has(pos.key)) return;
+          const e = store({ key: pos.key, fen: pos.fen, lines: u.lines, asked: 1, depth: u.depth, direct: true });
+          if (e) publish(e, 'fast');
+        },
+      });
+      if (!live()) return;
+      if (quick) publish(quick, 'refined');
+    }
+    const ahead = lookPast(pos, table.get(pos.key), live);
+    const had = table.get(pos.key);
+    const fine = await solve(pos.fen, { depth: opt.refineDepth, movetime: opt.refineMs, priority: PRIO.refine, direct: true });
+    if (!live()) return;
+    if (fine && fine !== had) publish(fine, 'refined');
+    // The other nets only vote once there is time for it.
+    for (const [id] of nets()) want(id, pos.fen, PRIO.ahead);
+    await ahead;
+    if (live() && fine && fine !== had) await lookPast(pos, fine, live);
+  }
+
+  /** The user is thinking. Prepare answers for what comes after the suggested moves. */
+  async function lookPast(pos, entry, live) {
+    for (const m of [...(entry?.moves ?? [])].slice(0, opt.aheadMoves)) {
+      if (!live()) return;
+      const c = new Chess(pos.fen);
+      c.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
+      if (c.isGameOver()) continue;
+      await thinkAhead(c.fen(), live, [
+        { depth: opt.quickDepth, priority: PRIO.ahead, movetime: opt.entryMs },
+        { depth: opt.tableDepth, priority: PRIO.ahead - 1, movetime: opt.entryMs, limit: opt.aheadDeep },
+      ], { human: opt.aheadHuman });
+    }
+  }
+
+  function start(pos) {
+    // Runs after the caller has drawn the answer.
+    queueMicrotask(() => work(pos).catch((e) => console.error(e)));
+  }
+
+  return {
+    modes: [...MODES],
+    /** An engine was loaded or shut down. The position on the board is answered again with what is there now. */
+    refresh() {
+      if (disposed) return;
+      gen++;
+      if (cur) { cur = { ...cur, t0: now(), announce: true }; start(cur); }
+    },
+
+    setSettings(next) {
+      const merged = { ...settings, ...next };
+      if (merged.engineId === settings.engineId && merged.level === settings.level) return;
+      if (merged.level !== settings.level) {
+        for (const l of lanes.values()) for (const x of l.pending.values()) x.resolve(null);
+        lanes = new Map();
+      }
+      settings = merged;
+      // Questions to an engine that no longer has a say are dropped.
+      const keep = new Set([chooser(), guide()]);
+      for (const l of lanes.values()) {
+        if (keep.has(l.id)) continue;
+        for (const x of l.pending.values()) x.resolve(null);
+        l.pending.clear();
+      }
+      gen++; // the Stockfish lines stay, only the choice from them changes
+      if (cur) { cur = { ...cur, t0: now(), announce: true }; start(cur); }
+    },
+
+    setPosition(fen, { myColor } = {}) {
+      if (disposed) return null;
+      const t0 = now();
+      const key = posKey(fen);
+      const myTurn = key.split(' ')[1] === colour(myColor);
+      const same = cur && cur.key === key && cur.myTurn === myTurn;
+      if (!same) {
+        cur = { fen, key, myTurn, t0 };
+        refreshStats = null;
+        if (!myTurn) coverage = undefined;
+        start(cur);
+      }
+      if (!myTurn) return null;
+      const entry = table.get(key);
+      if (entry && entry.gen !== gen) pick(entry);
+      lookupMs = now() - t0;
+      if (!entry) return null;
+      return suggestion(entry.moves, entry.direct && entry.asked < opt.fastDepth ? 'fast' : 'table', t0);
+    },
+
+    on(type, cb) {
+      listeners[type].add(cb);
+      return () => listeners[type].delete(cb);
+    },
+
+    async lines(fen, uci) {
+      const before = new Chess(fen);
+      const mv = before.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+      const tree = { uci, san: mv.san, replies: [] };
+      if (before.isCheckmate()) return { ...tree, mate: 1 };
+      if (before.isGameOver()) return { ...tree, cp: 0 };
+      const botFen = before.fen();
+      const known = table.get(posKey(fen))?.moves.find((m) => m.uci === uci);
+      const task = createTask(posKey(fen));
+      const scored = known ? Promise.resolve(known)
+        : task.search(fen, { multipv: 1, depth: opt.tableDepth, movetime: opt.entryMs, searchmoves: [uci], priority: PRIO.lines })
+          .then((r) => r?.lines?.[0]);
+      await Promise.race([want(guide(), botFen, PRIO.now), sleep(opt.policyWaitMs)]);
+      const list = [...movesOf(botFen)];
+      order(botFen, list);
+      tree.replies = await Promise.all(list.slice(0, opt.lineReplies).map(async (r) => {
+        const out = { uci: r.uci, san: r.san, ...(r.p != null ? { p: r.p } : {}) };
+        const c = new Chess(r.after);
+        if (c.isCheckmate()) return { ...out, mate: -1, answer: null };
+        if (c.isGameOver()) return { ...out, cp: 0, answer: null };
+        const e = await solve(r.after, { depth: opt.tableDepth, priority: PRIO.lines });
+        if (!e) return { ...out, answer: null };
+        if (e.gen !== gen) pick(e);
+        const a = e.moves[0];
+        return { ...out, ...e.best, answer: { uci: a.uci, san: a.san, ...score(a) } };
+      }));
+      const s = await scored;
+      task.end();
+      return { ...tree, ...score(s) };
+    },
+
+    dispose() {
+      disposed = true;
+      cur = null;
+      for (const t of [...tasks]) t.cancel();
+      for (const l of lanes.values()) for (const x of l.pending.values()) x.resolve(null);
+      lanes.clear();
+      table.clear();
+      listeners.suggestion.clear();
+      listeners.stats.clear();
+    },
+  };
+}

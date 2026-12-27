@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Chess Helper">
+<rect width="512" height="512" fill="#080c16"/>
+<g transform="translate(106 62) scale(3)"><g stroke-linejoin="round" stroke-linecap="round"><g fill="none" stroke="#080c16" stroke-width="3.4"><path d="M33 80C33 67 42 60 46 50C42 55 36 60 29 62C24 63 20 59 21 54C23 44 32 32 44 22L47 10L56 19C71 27 76 52 70 80Z"/><path d="M28.5 78H71.5a3.5 3.5 0 0 1 3.5 3.5V85.5a3.5 3.5 0 0 1 -3.5 3.5H28.5a3.5 3.5 0 0 1 -3.5 -3.5V81.5a3.5 3.5 0 0 1 3.5 -3.5Z"/></g><g fill="#f4f6fa"><path d="M33 80C33 67 42 60 46 50C42 55 36 60 29 62C24 63 20 59 21 54C23 44 32 32 44 22L47 10L56 19C71 27 76 52 70 80Z"/><path d="M28.5 78H71.5a3.5 3.5 0 0 1 3.5 3.5V85.5a3.5 3.5 0 0 1 -3.5 3.5H28.5a3.5 3.5 0 0 1 -3.5 -3.5V81.5a3.5 3.5 0 0 1 3.5 -3.5Z"/></g><path fill="none" stroke="#080c16" stroke-width="3" d="M39.5 35.5h1"/></g></g>
+<rect x="196" y="364" width="120" height="10" rx="5" fill="#5b9dff"/>
+</svg>
