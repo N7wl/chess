@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo board</title>
+<script type="importmap">{ "imports": { "chess.js": "../vendor/chess/chess.js" } }</script>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: rgb(48,46,43); color: #dddbd9; font: 16px system-ui, sans-serif; height: 100vh; display: flex; gap: 32px; padding: 16px 24px 12px; justify-content: center; overflow: hidden; }
+  body.light { background: #ececec; color: #333; }
+  body.stone { background: linear-gradient(160deg, #6f8a7d, #3f5a50 55%, #1d2f29); }
+  main { display: flex; flex-direction: column; gap: 10px; }
+  .bar { display: flex; align-items: center; gap: 10px; height: 40px; font-weight: 600; }
+  .face { width: 40px; height: 40px; border-radius: 3px; background: #7a6a58; }
+  #me .face { background: #8f98a3; }
+  .clock { margin-left: auto; padding: 4px 14px; border-radius: 4px; background: #3a3835; color: #fff; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .clock.w { background: #fff; color: #262522; }
+  #board { display: block; border-radius: 3px; }
+  aside { width: 312px; background: rgb(38,37,34); border-radius: 6px; padding: 16px; display: flex; flex-direction: column; gap: 10px; color: #dddbd9; }
+  body.light aside { background: #fff; color: #333; }
+  h1 { font-size: 18px; margin: 0; }
+  p { margin: 0; line-height: 1.4; }
+  #count { min-height: 23px; font-weight: 600; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  select, button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid #5a5753; background: #3f3d3a; color: #fff; min-width: 0; }
+  select { max-width: 200px; }
+  button { cursor: pointer; flex: 1; }
+  .row { display: flex; gap: 8px; }
+  #moves { flex: 1; overflow-y: auto; display: grid; grid-template-columns: 36px 1fr 1fr; gap: 4px 8px; align-content: start; font-weight: 600; min-height: 0; }
+  #moves i { color: #8b8987; font-style: normal; font-weight: 400; }
+  .small { font-size: 14px; color: #b5b2ae; } body.light .small { color: #555; }
+  @media (max-width: 800px) { body { flex-direction: column; height: auto; overflow: auto; padding: 8px; } aside { width: auto; } #moves { max-height: 160px; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="bar" id="bot"><div class="face"></div><span></span><b class="clock"></b></div>
+  <canvas id="board" aria-label="Chess board playing a sample game"></canvas>
+  <div class="bar" id="me"><div class="face"></div><span>You</span><b class="clock"></b></div>
+</main>
+<aside>
+  <h1>Demo board</h1>
+  <p>Open this page on the laptop, start the app on the phone and point the phone's camera at this board. The game plays on its own.</p>
+  <p id="count" role="status"></p>
+  <div class="row"><button id="play">Pause</button><button id="restart">Start again</button></div>
+  <div class="row"><button id="back" aria-label="Step back">&larr;</button><button id="fwd" aria-label="Step forward">&rarr;</button></div>
+  <label>Game <select id="game"></select></label>
+  <label>Board <select id="theme"></select></label>
+  <label>Pace <select id="think"><option value="Infinity" selected>like a real game</option><option value="2000">quick</option><option value="700">very quick</option></select></label>
+  <label>Slide time <select id="anim"><option value="0">none</option><option value="100">0.1 s</option><option value="200" selected>0.2 s</option><option value="300">0.3 s</option></select></label>
+  <label>Extras <select id="extra"><option value="">none</option><option value="box">box before the game</option><option value="arrows">hint arrows</option><option value="marks">own arrows</option><option value="undo">taking moves back</option></select></label>
+  <div id="moves"></div>
+  <p class="small">Space pauses. The arrow keys step through the moves, like looking back at a game.</p>
+</aside>
+<script type="module" src="./demo-board.js"></script>
+</body>
+</html>

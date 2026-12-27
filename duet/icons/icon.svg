@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<rect width="512" height="512" fill="#16324a"/>
+<!--KNIGHT-->
+<path d="M96 400H296V352L416 424L296 496V448H96Z" fill="#00d060" stroke="#fff" stroke-width="12" stroke-linejoin="round" transform="translate(0 -22)"/>
+</svg>

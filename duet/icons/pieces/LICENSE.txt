@@ -1,0 +1,4 @@
+Chess pieces "cburnett" by Colin M.L. Burnett (https://en.wikipedia.org/wiki/User:Cburnett)
+Licence: GPL version 2 or later (https://www.gnu.org/licenses/gpl-2.0.txt)
+Taken unchanged from https://github.com/lichess-org/lila/tree/master/public/piece/cburnett
+The same drawings are inlined in app/js/ui/pieces.js (made by scripts/ui-assets.mjs).
