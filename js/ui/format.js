@@ -1,4 +1,5 @@
 // Pure helpers for the phone screen. No DOM, runs in Node.
+import { MAX_OTHERS } from '../engine/registry.js';
 
 const EMPTY = new Array(64).fill(null);
 
@@ -62,6 +63,23 @@ export function currentMoves(state) {
   if (!s || !s.moves) return [];
   if (s.fen && state.fen && fenKey(s.fen) !== fenKey(state.fen)) return [];
   return s.moves.slice(0, 3);
+}
+
+// The moves of the other engines as tags: { ...move, name, same }. same means it is the best move of the picked one.
+// None while the switch is off or while there is no move to compare with.
+export function otherTags(state) {
+  const best = currentMoves(state)[0];
+  if (!state.othersOn || !state.others || !best) return [];
+  const names = new Map((state.engines || []).map((e) => [e.id, e.short || e.name]));
+  return state.others.filter((o) => o.id !== state.settings.engineId).slice(0, MAX_OTHERS)
+    .map((o) => ({ ...o, name: names.get(o.id) || o.id, same: o.uci === best.uci }));
+}
+// The rows of the sheet: the moves, and the move of another engine when that one is in focus.
+export function shownMoves(state) {
+  const moves = currentMoves(state), uci = state.selectedUci;
+  if (!uci || !state.others || moves.some((m) => m.uci === uci)) return moves;
+  const other = otherTags(state).find((o) => o.uci === uci);
+  return other ? [...moves, other] : moves;
 }
 
 // Arrow outline as 7 points. Tail starts a little off the from-square centre, tip is at the to-square centre.

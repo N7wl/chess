@@ -8,11 +8,15 @@
 // Who orders the user's moves is the chooser: a net, a UCI engine from `proposers` (docs/ENGINES.md) or the
 // tiny engine on the page. All three give a short ranked list per position through policy(). Stockfish still
 // checks and scores every shown move, and each move says who proposed it in `by`.
+//
+// Other engines (setOthers, off by default) say what they would play in the position on the board. They are asked
+// after the picked engine has its answer, never before, and they never touch the table or the shown moves.
 import { Chess } from '../core/chess.js';
 import { lookup as bookLookup } from './book.js';
 import { search as miniSearch } from './mini/index.js';
 import { rankMoves } from './likely.js';
 import { quickSafe } from './safety.js';
+import { MAX_OTHERS } from './registry.js';
 
 // Depths are tuned for two single-thread workers on a phone (about 100 to 200 thousand nodes a second each).
 const DEFAULTS = {
@@ -48,7 +52,7 @@ const DEFAULTS = {
   maxEntries: 4000,
 };
 const HELPERS = { book: bookLookup, mini: miniSearch, likely: rankMoves, quickSafe };
-const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, extra: 41, second: 40, deep: 30, ahead: 10 };
+const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, others: 45, extra: 41, second: 40, deep: 30, ahead: 10 };
 /** Ids the brain knows by itself. Any other id is a net from netEngines or a UCI engine from proposers. */
 export const MODES = ['stockfish', 'balanced', 'agree', 'instant'];
 const INSTANT = 'instant';
@@ -187,11 +191,12 @@ const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c
  * helpers can replace or switch off (null) the small modules: { book, mini, likely, quickSafe }.
  * engineId 'stockfish', 'balanced', 'agree' and 'instant' are always there (MODES). Any other id is a net from
  * netEngines or a UCI engine from proposers. Both collections are read live, engines come and go while the app runs.
+ * spares (id -> engine) holds what was loaded only for setOthers(). It has no say in the shown moves.
  */
-export function createBrain({ sfPool, netEngines, proposers, now = () => performance.now(), options, helpers } = {}) {
+export function createBrain({ sfPool, netEngines, proposers, spares, now = () => performance.now(), options, helpers } = {}) {
   const opt = { ...DEFAULTS, ...options };
   const help = { ...HELPERS, ...helpers };
-  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set() };
+  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set() };
   const table = new Map(); // key -> entry
   const noMoves = new Set(); // keys where the game is over
   const tasks = new Set();
@@ -205,6 +210,8 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
   let cur = null; // { fen, key, myTurn, t0 }
   let coverage;
   let refreshStats = null;
+  let others = []; // ids of the other engines that are asked too
+  let othersRun = 0;
   let lookupMs = 0;
   let disposed = false;
 
@@ -235,8 +242,9 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       return out;
     },
   };
+  const spare = (id) => collection(spares).find(([k]) => k === id)?.[1] ?? null;
   /** Anything that can rank moves: a net, a UCI engine or the tiny engine. */
-  const provider = (id) => (id === INSTANT ? mini || null : net(id) ?? collection(proposers).find(([k]) => k === id)?.[1] ?? null);
+  const provider = (id) => (id === INSTANT ? mini || null : net(id) ?? collection(proposers).find(([k]) => k === id)?.[1] ?? spare(id));
 
   /** The net that gives humanP and the order of the bot's moves. */
   function guide() {
@@ -338,6 +346,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
   }
 
   function onPolicy(id, { key }) {
+    if (others.length && id !== chooser() && !net(id)) return; // only one of the other engines, askOthers() waits for it
     const entry = table.get(key);
     if (!entry) return;
     if (id === chooser() && missing(entry.lines, key, entry.tried).length) addNetMoves(entry);
@@ -525,6 +534,75 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     emit('score', { fen: cur.fen, ...entry.best });
   }
 
+  // ---- what the other engines would play in the position on the board
+
+  /** Who ranks the moves for an engine of the picker. null means Stockfish alone. */
+  const rankerOf = (id) => (id === 'stockfish' ? null : id === 'balanced' || id === 'agree' ? 'maia' : id);
+  const checked = (pos, u, depth) => (pos.checks?.get(u)?.depth ?? 0) >= depth;
+  const wanted = (pos, entry, id) => (policyOf(rankerOf(id), pos.key) ?? []).slice(0, opt.extraMoves)
+    .filter((m) => m.p >= opt.extraP && !entry.lines.some((l) => l.uci === m.uci)).map((m) => m.uci);
+
+  /** The move that would be marked if this engine was the picked one, or null while that is not known. */
+  function opinion(pos, entry, id) {
+    const ranker = rankerOf(id);
+    const pol = policyOf(ranker, pos.key);
+    if (ranker && !pol) return null;
+    const more = wanted(pos, entry, id);
+    if (more.some((u) => !pos.checks?.has(u))) return null;
+    // Kept apart from entry.lines, so the shown moves are the same with and without the other engines.
+    const lines = entry.lines.concat(more.map((u) => pos.checks.get(u).line).filter(Boolean));
+    const sanOf = sanFor(pos.fen, lines.map((l) => l.uci), new Map(entry.san));
+    const how = !ranker ? 'stockfish' : id === 'balanced' || id === 'agree' ? id : 'net';
+    const m = chooseMoves({
+      lines, policy: pol, level: settings.level, sanOf, shown: 1, minP: opt.minHumanP, mode: how,
+      margin: opt.balancedMargin, agree: agreeOpt(), keepUci: pos.said?.find((x) => x.id === id)?.uci,
+    })[0];
+    if (!m) return null;
+    // A move that only Stockfish stands behind is not this engine's move.
+    const p = pol?.findIndex((x) => x.uci === m.uci) ?? -1;
+    if (how === 'net' && !(pol[p]?.p >= opt.minHumanP)) return null;
+    if (how === 'agree' && !(p >= 0 && p < opt.agreeTop && pol[p].p >= opt.agreeP)) return null;
+    if (ranker !== 'maia') delete m.humanP;
+    return { id, uci: m.uci, san: m.san, ...score(m), pv: m.pv, ...(m.humanP != null ? { humanP: m.humanP } : {}) };
+  }
+
+  /** Runs beside the work on the shown moves and is dropped with the position. Nothing waits for it. */
+  async function askOthers(pos) {
+    const run = ++othersRun;
+    const live = () => !disposed && cur === pos && run === othersRun;
+    await sleep(0); // the frame that draws the main move ends first
+    const entry = live() ? table.get(pos.key) : null;
+    if (!entry || !pos.myTurn || entry.asked < opt.fastDepth) return; // work() comes back when the main answer is there
+    const ids = others.filter((id) => id !== settings.engineId);
+    pos.checks ??= new Map(); // move -> { depth, line }
+    const tell = () => {
+      const list = ids.map((id) => opinion(pos, entry, id)).filter(Boolean);
+      const key = JSON.stringify(list);
+      if (pos.saidKey === key) return;
+      pos.saidKey = key;
+      pos.said = list;
+      emit('others', { fen: pos.fen, list });
+    };
+    tell();
+    let line = Promise.resolve(); // Stockfish checks one engine's moves at a time
+    const check = async (id) => {
+      const todo = live() ? wanted(pos, entry, id).filter((u) => !checked(pos, u, entry.asked)) : [];
+      if (!todo.length) return;
+      const task = createTask(pos.key);
+      const r = await task.search(pos.fen, { multipv: todo.length, depth: entry.asked, movetime: opt.entryMs, searchmoves: todo, priority: PRIO.others });
+      task.end();
+      if (r?.lines) for (const u of todo) pos.checks.set(u, { depth: entry.asked, line: r.lines.find((l) => l.uci === u) ?? null });
+    };
+    await Promise.all(ids.map(async (id) => {
+      const ranker = rankerOf(id);
+      if (!ranker || !provider(ranker)) return; // not loaded yet, refreshOthers() asks again
+      await want(ranker, pos.fen, PRIO.others, true);
+      line = line.then(() => check(id));
+      await line;
+      if (live()) tell();
+    }));
+  }
+
   // ---- the Stockfish score of the position on the board, always from the user's side
 
   function tell(pos, s) {
@@ -689,6 +767,11 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     for (const [, e] of collection(proposers)) {
       try { e.drop?.((fen) => useful.has(posKey(fen))); } catch { /* an engine that is going away */ }
     }
+    // One of the other engines that can not hear `stop` ends its short search by itself. That costs less than
+    // a new worker, and only the newest question waits behind it.
+    for (const [, e] of collection(spares)) {
+      try { if (e.stops) e.drop?.((fen) => posKey(fen) === pos.key); } catch { /* an engine that is going away */ }
+    }
     const game = new Chess(pos.fen);
     if (game.isGameOver()) {
       tell(pos, game.isCheckmate() ? { mate: pos.myTurn ? -1 : 1 } : { cp: 0 });
@@ -721,11 +804,13 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       if (!live()) return;
       if (quick) publish(quick, 'refined');
     }
+    if (others.length) askOthers(pos);
     const ahead = lookPast(pos, table.get(pos.key), live);
     const had = table.get(pos.key);
     const fine = await solve(pos.fen, { depth: opt.refineDepth, movetime: opt.refineMs, priority: PRIO.refine, direct: true });
     if (!live()) return;
     if (fine && fine !== had) publish(fine, 'refined');
+    if (others.length && fine && fine !== had) askOthers(pos);
     // The other nets only vote once there is time for it.
     for (const [id] of nets()) want(id, pos.fen, PRIO.ahead);
     await ahead;
@@ -757,7 +842,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     refresh() {
       if (disposed) return;
       gen++;
-      if (cur) { cur = { ...cur, t0: now(), announce: true }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null }; start(cur); }
     },
 
     setSettings(next) {
@@ -769,15 +854,33 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       }
       settings = merged;
       // Questions to an engine that no longer has a say are dropped.
-      const keep = new Set([chooser(), guide()]);
+      const keep = new Set([chooser(), guide(), ...others.map(rankerOf)]);
       for (const l of lanes.values()) {
         if (keep.has(l.id)) continue;
         for (const x of l.pending.values()) x.resolve(null);
         l.pending.clear();
       }
       gen++; // the Stockfish lines stay, only the choice from them changes
-      if (cur) { cur = { ...cur, t0: now(), announce: true }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null }; start(cur); }
     },
+
+    /**
+     * Picker ids whose move is wanted next to the shown ones, [] for none. The event 'others' { fen, list } brings
+     * them, each when it is ready: [{ id, uci, san, cp | mate, pv, humanP? }]. The picked engine is left out.
+     */
+    setOthers(ids) {
+      const next = [...new Set(ids ?? [])].slice(0, MAX_OTHERS);
+      if (next.join() === others.join()) return;
+      const had = others.length;
+      others = next;
+      if (cur && next.length) askOthers(cur);
+      if (had && !next.length) {
+        othersRun++;
+        if (cur) { cur.saidKey = null; emit('others', { fen: cur.fen, list: [] }); }
+      }
+    },
+    /** One of the other engines was loaded. */
+    refreshOthers() { if (cur && others.length) askOthers(cur); },
 
     /** from is { fen, uci }, the position before and the one move that led here, when both are known. */
     setPosition(fen, { myColor, from } = {}) {
@@ -851,6 +954,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       listeners.suggestion.clear();
       listeners.stats.clear();
       listeners.score.clear();
+      listeners.others.clear();
     },
   };
 }

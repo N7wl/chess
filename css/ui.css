@@ -131,6 +131,20 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 .stale .ch-strip.best::before, .stale .ch-move.best::before { background: var(--quiet); }
 .stale .ch-strip .why { color: var(--quiet); }
 
+/* what other engines would play, one quiet line of tags that sits on the strip. The strip itself never moves. */
+.ch-others { display: flex; gap: 4px; margin-bottom: -8px; padding: 3px 6px; border: 1px solid var(--glass-line); border-bottom-color: var(--line); border-radius: 14px 14px 0 0; background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
+.tagged .ch-strip { border-top: 0; border-radius: 0 0 14px 14px; }
+.ch-tag { display: flex; align-items: center; gap: 5px; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: 9px; font: 400 13px/1 var(--font); white-space: nowrap; color: var(--quiet); }
+.ch-tag b { font-weight: 600; color: var(--soft); }
+.ch-tag.same::after {
+  content: ''; width: 12px; height: 12px; background: currentColor;
+  -webkit-mask: var(--tick) center / contain no-repeat; mask: var(--tick) center / contain no-repeat;
+}
+.ch-tag.same b { display: none; }
+.ch-tag.on { border-color: var(--line-2); background: var(--fill-2); color: var(--soft); }
+.ch-tag.on b { color: var(--text); }
+.stale .ch-tag b { color: var(--quiet); }
+
 /* ---- messages ---- */
 .ch-note { display: flex; align-items: center; gap: 12px; padding: 9px 9px 9px 16px; border-radius: 14px; }
 .ch-note > div { flex: 1; min-width: 0; padding: 2px 0; }
@@ -239,6 +253,10 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 .ch-switch i::after { content: ''; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--quiet); }
 .ch-switch.on i { background: var(--text); box-shadow: none; }
 .ch-switch.on i::after { left: 19px; background: var(--page); }
+.ch-ticks { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 12px; }
+.ch-tick { height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; font: 400 13px/1 var(--font); color: var(--soft); }
+.ch-tick.on { border-color: var(--line-2); background: var(--fill-2); font-weight: 500; color: var(--text); }
+.ch-tick:disabled { opacity: .45; cursor: default; }
 .ch-small { margin-top: 14px; padding: 0 16px; font-size: 13px; line-height: 1.4; color: var(--quiet); }
 .ch-tool + .ch-small { margin-top: 0; padding-top: 14px; border-top: 1px solid var(--line); }
 .ch-licence { margin-top: 10px; font-size: 12px; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }

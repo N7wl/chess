@@ -116,6 +116,7 @@ export function createUciEngine(entry, {
     // A second, longer look at the position on the board is worth it, except for an engine that is held
     // back to a level. That one picks with dice, and a second throw would only make the shown move jump.
     deep: !(entry.hasLevels && entry.levels),
+    stops: entry.stop !== false,   // it hears `stop` while it searches
     ready,
     pool,
     /** The level option in use, for the screen and the tests: { option, value } or null. */

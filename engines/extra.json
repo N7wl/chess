@@ -46,6 +46,7 @@
   {
     "id": "sf10",
     "name": "Stockfish 10 classic",
+    "short": "SF 10",
     "kind": "uci",
     "license": "GPL-3.0-or-later",
     "source": "https://github.com/niklasf/stockfish.js",

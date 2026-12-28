@@ -26,7 +26,7 @@ import { createSecondReader, TRACKER_WITH_SECOND } from './vision/second-reader.
 import { createLearnedReader } from './vision/reader-ml-client.js';
 import * as finder from './vision/finder.js';
 import { createBrain } from './engine/brain.js';
-import { createRegistry, loadExtra, pickerList, DEFAULT_ENGINE, EXTRA_PATH } from './engine/registry.js';
+import { createRegistry, loadExtra, pickerList, otherEngines, MAX_OTHERS, DEFAULT_ENGINE, EXTRA_PATH } from './engine/registry.js';
 import { createEngineLoader } from './engine/loader.js';
 import { reasonFor, explainMove, explainCompare } from './explain/index.js';
 import { Chess } from './core/chess.js';
@@ -69,7 +69,7 @@ const secondReader = twoReaders ? createSecondReader({
   readA: (board) => (oneLook ??= createTracker()).readNow(board),
 }) : null;
 const hook = debug ? {
-  log: [], shown: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
+  log: [], shown: [], others: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
   work: [], cam: { callbacks: 0, first: null, last: null },     // the cost of every frame, and how many pictures the camera handed over
   state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes }, second: secondReader ? { ...secondReader.stats(), reader: learned.info() } : null }),
   timings: () => ({ meter: meter.snapshot(), moves: controller?.timings() ?? [] }),
@@ -82,6 +82,12 @@ if (hook) {
   const realTracker = tracker, realUi = ui;
   tracker = {
     ...realTracker,
+    // a position or a move that the second reader found
+    take(...a) {
+      const events = realTracker.take(...a);
+      for (const e of events) keep(hook.log, { ...e, by: 'second', tFrame: now(), at: now(), frame: hook.frame });
+      return events;
+    },
     push(board, t) {
       const events = realTracker.push(board, t);
       if (events.length) for (const e of events) keep(hook.log, { ...e, tFrame: t, at: now(), frame: hook.frame });
@@ -103,10 +109,11 @@ if (hook) {
     ...(realUi.setOverlay && { setOverlay(o) { realUi.setOverlay(o); if (o && 'corners' in o) noteOverlay(o.corners); } }),
     set(patch) {
       realUi.set(patch);
-      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar']) if (k in patch) hook.screen[k] = patch[k];
+      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick']) if (k in patch) hook.screen[k] = patch[k];
       if ('corners' in patch && !realUi.setOverlay) noteOverlay(patch.corners);
       if ('preview' in patch) hook.screen.preview = !!patch.preview;
       for (const k of ['phase', 'reading', 'readProblem', 'boardFound', 'turnGuessed']) if (k in patch) { keep(hook.states, { at: now(), frame: hook.frame, [k]: patch[k] }); }
+      if (patch.others) keep(hook.others, { at: now(), frame: hook.frame, ids: patch.others.map((o) => o.id), ucis: patch.others.map((o) => o.uci) });
       if ('fen' in patch || 'suggestion' in patch) {
         const s = patch.suggestion;
         keep(hook.shown, {
@@ -123,12 +130,21 @@ if (hook) {
   addEventListener('unhandledrejection', (e) => keep(hook.errors, text(e.reason)));
 }
 
+// ?rec keeps the last 20 seconds of small camera pictures in memory, with a button to save them (vision/recorder.js)
+let recorder = null;
+if (params.has('rec')) import('./vision/recorder.js').then((m) => {
+  recorder = m.createRecorder({ video, state: () => { const s = controller?.state(); return s ? { fen: s.fen, phase: s.phase, inView: s.inView, corners: s.corners, reading: s.reading, problem: s.readProblem, squares: s.squares } : {}; } });
+  recorder.button();
+  for (const name of ['push', 'take']) { const real = tracker[name]; tracker[name] = (...a) => { const list = real(...a); for (const e of list) recorder.event(e); return list; }; }
+}).catch((err) => console.warn('no recorder', err));
+
 // ---- 2. engines ----
 // The picker is built from the engine registry: the built-in entries and what app/engines/extra.json adds.
 // Stockfish checks and scores every move, so it is always loaded. Besides it only the chosen engine is alive.
 const registry = createRegistry();
 const netEngines = new Map();      // id -> net engine, the brain reads this live
 const proposers = new Map();       // id -> UCI engine, the brain reads this live
+const spares = new Map();          // engines that are loaded only for the switch "Other engines"
 const engineState = { stockfish: 'loading' };
 const engineInfo = () => ({
   ...engineState, nets: { maia: loader.state('maia') }, pool: sfPool.using, stats: sfPool.stats(),
@@ -158,7 +174,7 @@ sfPool.ready.then((which) => {
   note('engine', `No chess engine could start (${text(err)}). The board is still followed, but no moves are shown.`);
 });
 
-const brain = createBrain({ sfPool, netEngines, proposers });
+const brain = createBrain({ sfPool, netEngines, proposers, spares });
 
 // The engine modules are fetched in the background. An engine object is handed out at once and gets
 // its real part when the module is there, so a broken module only fails that one engine.
@@ -186,6 +202,7 @@ function lazyEngine(id, module, make, history = false) {
     id, ready,
     get backend() { return real?.backend ?? null; },
     get deep() { return !!real?.deep; },
+    get stops() { return !!real?.stops; },
     get level() { return real?.level ?? null; },
     policy: (fens, o) => (real ? real.policy(fens, history ? withHistory(fens, o) : o) : Promise.reject(new Error('the engine is not loaded'))),
     preload: (level) => real?.preload?.(level),
@@ -198,7 +215,7 @@ function lazyEngine(id, module, make, history = false) {
 
 const mbText = (n) => (n >= 10485760 ? (n / 1048576).toFixed(0) : (n / 1048576).toFixed(1));
 const loader = createEngineLoader({
-  registry, nets: netEngines, proposers,
+  registry, nets: netEngines, proposers, spares,
   createNet: (id) => lazyEngine(id, humanModule, (m) => m.createNetEngine(id), true),
   createUci: (entry) => lazyEngine(entry.id, uciModule, (m) => m.createUciEngine(entry, { baseUrl: APP_ROOT })),
   // An extra engine is saved for use without internet the first time it is picked. Stockfish and the
@@ -225,7 +242,29 @@ const loader = createEngineLoader({
     note('net', `${entry.needs === 'net' ? 'The human-style engine' : entry.name} could not load, so Stockfish picks the moves. Tap it again to retry.`);
     brain.refresh();
   },
+  onOther(id, engine, err) {
+    if (err) { console.warn(`${id} failed`, err); return; }       // its tag stays away, nothing else changes
+    if (hook) (hook.boot.loaded ??= {})[id] = now() - hook.boot.t0;
+    engine.preload?.(store.get('level'))?.catch?.(() => {});
+    brain.refreshOthers();
+  },
+  onMoved: () => brain.refresh(),
 });
+
+// "Other engines": which ones are asked besides the picked one. Nothing at all while the switch is off.
+// ?others=1 switches it on for one visit, ?others=maia,lc0 also says which ones, for tests.
+const othersAsked = params.get('others');
+let othersOn = othersAsked != null ? othersAsked !== '0' : store.get('others');
+let othersTicked = othersAsked && !/^[01]$/.test(othersAsked) ? othersAsked.split(',') : store.get('otherEngines');
+const othersFor = (picked) => otherEngines(registry, picked, othersTicked);
+let othersReady = false;           // nothing is loaded for it before the picked engine and Stockfish are up
+function setOthers(picked = loader.chosen ?? savedEngine ?? DEFAULT_ENGINE) {
+  const ids = othersFor(picked);
+  ui.set({ othersOn, othersPick: ids });
+  const use = othersOn && othersReady ? ids : [];
+  brain.setOthers(use);
+  return use;
+}
 
 function drawPicker() {
   const states = loader.states();
@@ -239,7 +278,7 @@ function pickEngine(id) {
   userPicked = true;
   store.set('engine', id);
   note('net', '');
-  return loader.select(id);
+  return loader.select(id, setOthers(id));
 }
 
 // The saved choice is loaded from the first moment. A saved extra engine has to wait for extra.json.
@@ -256,6 +295,7 @@ const firstLoad = (async () => {
   await loader.select(id);
 })();
 firstLoad.then(() => { if (hook) hook.boot.netsReady = now() - hook.boot.t0; });
+Promise.allSettled([firstLoad, sfPool.ready, extraDone]).then(() => { othersReady = true; loader.setOthers(setOthers()); });
 
 // ---- camera and grabber ----
 let camera = null, grabber = null, starting = false, grabberKey = '', wanted = false;
@@ -326,6 +366,7 @@ let lastPicture = -1, sameCount = 0, framesSeen = 0;
 const nextFrame = hasRvfc
   ? (cb) => video.requestVideoFrameCallback((ts, meta) => {
     framesSeen++;
+    if (recorder) setTimeout(() => recorder.frame(ts), 0);
     if (hook) { hook.cam.callbacks++; hook.cam.first ??= meta.presentedFrames; hook.cam.last = meta.presentedFrames; }
     cb(ts, meta);
   })
@@ -333,6 +374,7 @@ const nextFrame = hasRvfc
     const at = video.currentTime;
     if (at === lastPicture && ++sameCount < 4) { requestAnimationFrame(tick); return; }
     lastPicture = at; sameCount = 0; framesSeen++;
+    if (recorder) setTimeout(() => recorder.frame(ts), 0);
     cb(ts);
   });
 
@@ -517,15 +559,22 @@ ui.on('readNow', fresh);
 ui.on('retryLoad', () => location.reload());
 ui.on('toggleSpeak', (on) => store.set('speak', !!on));
 ui.on('toggleWinBar', (on) => store.set('winBar', !!on));
+ui.on('toggleOthers', (on) => { othersOn = !!on; store.set('others', othersOn); loader.setOthers(setOthers()); });
+ui.on('setOthers', (ids) => {
+  othersTicked = ids.filter((id) => registry.has(id)).slice(0, MAX_OTHERS);
+  store.set('otherEngines', othersTicked);
+  loader.setOthers(setOthers());
+});
 ui.on('setTheme', (theme) => store.set('theme', theme === 'light' ? 'light' : 'dark'));
 ui.on('pickEngine', pickEngine);
 ui.on('setLevel', (level) => {
   store.set('level', level);
-  for (const e of netEngines.values()) e.preload?.(level)?.catch?.(() => {});
+  for (const e of [...netEngines.values(), ...spares.values()]) e.preload?.(level)?.catch?.(() => {});
 });
 ui.on('recalibrate', fresh);
 ui.on('switchCamera', switchCamera);
 ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme') });
+setOthers();
 drawPicker();
 if (hook) {
   hook.controller = controller;
@@ -645,8 +694,10 @@ import('./core/pwa.js').then(async (m) => {
   });
   if (hook) hook.boot.offline = { ...result, at: now() - hook.boot.t0 };
   // An extra engine that was loaded before the offline copy existed is saved now.
-  const chosen = registry.get(loader.chosen);
-  if (chosen?.extra && result.reason !== 'unsupported') m.saveFiles([{ path: chosen.worker }, ...chosen.files]).catch(() => {});
+  for (const id of loader.loaded()) {
+    const e = registry.get(id);
+    if (e?.extra && result.reason !== 'unsupported') m.saveFiles([{ path: e.worker }, ...e.files]).catch(() => {});
+  }
   if (result.cached) {
     ui.set({ offlineReady: true });
     note('offline', 'Saved. The app now also works without internet.');

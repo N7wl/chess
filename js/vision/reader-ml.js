@@ -3,6 +3,7 @@
 // The network is a few small convolutions in plain typed arrays, its numbers live in app/models/squares/.
 // See docs/READER-ML.md for what it was tested on and how to add a piece set.
 import MODEL from '../../models/squares/squares-v1.js';
+import { toEvidence } from './evidence-math.js';
 
 export const CLASSES = [null, 'wP', 'wN', 'wB', 'wR', 'wQ', 'wK', 'bP', 'bN', 'bB', 'bR', 'bQ', 'bK'];
 const NC = 13, WP = 1, WK = 6, BP = 7, BK = 12;
@@ -294,18 +295,26 @@ function squareColours(rgba, N) {
   return out;
 }
 /** Squares whose colour is tinted away from the other squares of their shade (the last-move highlight). */
-export function tintedSquares(rgba, N) {
+export function tintedSquares(rgba, N, red = null) {
   const col = squareColours(rgba, N), gain = boardGain(rgba, N), base = [[0, 0, 0], [0, 0, 0]], list = [];
   for (const sh of [0, 1]) for (let c = 0; c < 3; c++) {
     const a = []; for (let i = 0; i < 64; i++) if ((((i & 7) + (i >> 3)) & 1) === sh) a.push(col[i * 3 + c]);
     base[sh][c] = a.sort((x, y) => x - y)[16];
   }
+  const all = [];
   for (let i = 0; i < 64; i++) {
     const b = base[((i & 7) + (i >> 3)) & 1], d = [col[i * 3] - b[0], col[i * 3 + 1] - b[1], col[i * 3 + 2] - b[2]], m = (d[0] + d[1] + d[2]) / 3;
     // a tint changes the colour, glare and shadow only change the brightness: take the brightness part out
     const t = (Math.abs(d[0] - m) + Math.abs(d[1] - m) + Math.abs(d[2] - m)) * gain;      // as it would be at normal brightness
-    if (d[0] - m > 14 && d[1] - m < -0.2 * (d[0] - m)) continue;      // the red of a premove is not the last move
-    if (t > 48) list.push({ i, t, d: [d[0] - m, d[1] - m, d[2] - m] });
+    if (d[0] - m > 14 && d[1] - m < -0.2 * (d[0] - m)) { red?.push(i); continue; }      // the red of a premove is not the last move
+    all.push({ i, t, d: [d[0] - m, d[1] - m, d[2] - m] });
+  }
+  // A clear highlight is over 48. A real camera washes it out, so when fewer than two squares are that clear, a lower
+  // limit is tried: as low as the quiet of the other squares allows. It only counts when exactly two squares stand out.
+  for (const x of all) if (x.t > 48) list.push(x);
+  if (list.length < 2) {
+    const noise = all.map((x) => x.t).sort((a, b) => b - a)[8] ?? 0, low = all.filter((x) => x.t > Math.max(22, 2 * noise));
+    if (low.length === 2) return low;
   }
   return list;
 }
@@ -338,6 +347,8 @@ const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
  *   opts.orientation: 'white' | 'black' when the caller already knows the colour at the bottom.
  *   opts.unsureBelow: squares whose chance is under this are listed as unsure (default 0.9).
  *   opts.model: a model from loadModel(), default the built-in one.
+ *   opts.prior: evidence of earlier pictures of the same position (evidence.js, 64 x 13). The answer then has `fused`, the
+ *     reading of all the pictures together, in the same shape.
  *   opts.skipFlat: true (default) answers flat dark squares as empty without the network, 'all' flat pale squares
  *     too (fastest, less careful in glare), false runs the network on every square.
  * Returns {
@@ -348,11 +359,28 @@ const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
  *   highlight: [square names] tinted squares, lastMove: 'e2e4' | null when a tinted pair explains a move,
  *   inMotion: true when a move is caught half way (both tinted squares empty), read the next picture instead,
  *   turn: 'w' | 'b', turnKnown, confidence: 0..1 (chance that every square is right),
+ *   probs: the chances of this picture alone (64 x 13), tintAt and redAt: tinted and premove squares as screen indexes,
  *   unsure: [square names], repaired: [square names] changed by the sanity rules, legalCounts: boolean
  * }
  */
 export function readBoard(boardRGBA, N, opts = {}) {
-  const model = opts.model ?? sharedModel(), probs = classify(boardRGBA, N, model, opts.skipFlat ?? true);
+  const model = opts.model ?? sharedModel(), probs = classify(boardRGBA, N, model, opts.skipFlat ?? true).slice();
+  const red = [], tint = tintedSquares(boardRGBA, N, red).sort((a, b) => b.t - a.t), out = interpret(probs, tint, opts);
+  out.probs = probs; out.tintAt = tint.map((t) => t.i); out.redAt = red;
+  if (opts.prior) {
+    const sum = toEvidence(probs), p = new Float32Array(64 * NC);
+    for (let i = 0; i < 64; i++) {
+      let top = -Infinity, all = 0;
+      for (let c = 0; c < NC; c++) { sum[i * NC + c] += opts.prior[i * NC + c]; if (sum[i * NC + c] > top) top = sum[i * NC + c]; }
+      for (let c = 0; c < NC; c++) all += (p[i * NC + c] = Math.exp(sum[i * NC + c] - top));
+      for (let c = 0; c < NC; c++) p[i * NC + c] /= all;
+    }
+    out.fused = interpret(p, tint, opts);
+  }
+  return out;
+}
+/** From the chances and the tinted squares to a position with the chess rules applied. */
+function interpret(probs, tint, opts) {
   const { pick, repaired, legalCounts } = pickAndRepair(probs);
   const { score, pawns } = orientationScore(pick);
   const orientation = opts.orientation ?? (score >= 0 ? 'white' : 'black'), white = orientation === 'white';
@@ -366,7 +394,6 @@ export function readBoard(boardRGBA, N, opts = {}) {
   }
   const placement = placementOf(pick, white);
   // tinted pair: the piece now stands on one of them, the other is empty
-  const tint = tintedSquares(boardRGBA, N).sort((a, b) => b.t - a.t);
   let lastMove = null, turn = null;
   // both tinted squares empty: the move is still sliding (or being dragged), this picture is not the position yet
   const inMotion = tint.length === 2 && pick[tint[0].i] === 0 && pick[tint[1].i] === 0;

@@ -13,27 +13,27 @@ const SF_SOURCE = 'https://github.com/nmrugg/stockfish.js';
 // needs: what must be loaded for the choice, besides the Stockfish checker. 'net' is the human net.
 const BUILT_IN = [
   {
-    id: 'maia', name: 'Human', kind: 'human', needs: 'net', hasLevels: true,
+    id: 'maia', name: 'Human', short: 'Human', kind: 'human', needs: 'net', hasLevels: true,
     license: 'MIT', source: 'https://github.com/CSSLab/maia3',
     note: 'The move a person of your level would find',
   },
   {
-    id: 'balanced', name: 'Human and safe', kind: 'mode', needs: 'net', hasLevels: true,
+    id: 'balanced', name: 'Human and safe', short: 'Safe', kind: 'mode', needs: 'net', hasLevels: true,
     license: 'MIT and GPL-3.0', source: 'https://github.com/CSSLab/maia3',
     note: 'Human moves, but only the ones close to the best',
   },
   {
-    id: 'stockfish', name: 'Strongest', kind: 'uci', needs: null, hasLevels: false, multipv: true,
+    id: 'stockfish', name: 'Strongest', short: 'Stockfish', kind: 'uci', needs: null, hasLevels: false, multipv: true,
     license: 'GPL-3.0', source: SF_SOURCE, worker: SF_WORKER,
     note: 'The best moves there are, from Stockfish 17',
   },
   {
-    id: 'agree', name: 'Agree', kind: 'mode', needs: 'net', hasLevels: true,
+    id: 'agree', name: 'Agree', short: 'Agree', kind: 'mode', needs: 'net', hasLevels: true,
     license: 'MIT and GPL-3.0', source: 'https://github.com/CSSLab/maia3',
     note: 'Only moves that a person would find and Stockfish likes too',
   },
   {
-    id: 'sf-level', name: 'Stockfish at my level', kind: 'uci', needs: 'uci', hasLevels: true, multipv: true,
+    id: 'sf-level', name: 'Stockfish at my level', short: 'My level', kind: 'uci', needs: 'uci', hasLevels: true, multipv: true,
     license: 'GPL-3.0', source: SF_SOURCE, worker: SF_WORKER,
     // The first option the build really has is used.
     levels: [
@@ -43,13 +43,17 @@ const BUILT_IN = [
     note: 'Stockfish held back to the level on the slider',
   },
   {
-    id: 'instant', name: 'Instant', kind: 'builtin', needs: null, hasLevels: false,
+    id: 'instant', name: 'Instant', short: 'Instant', kind: 'builtin', needs: null, hasLevels: false,
     license: 'GPL-3.0', source: '',
     note: 'A tiny engine on the page, nothing to load, answers at once',
   },
 ];
 
 export const DEFAULT_ENGINE = 'maia';
+// "Other engines", the switch in settings: how many may take part. Until the user ticks some it is the first two of
+// the list that are not the picked engine. Leela costs about 30 MB and up to half a second of its own worker a move.
+export const MAX_OTHERS = 3;
+export const DEFAULT_OTHERS = ['maia', 'stockfish', 'lc0'];
 export const CHECKER = 'stockfish';
 
 const ID = /^[a-z][a-z0-9-]{0,31}$/;
@@ -114,7 +118,7 @@ export function cleanExtra(raw, taken = new Set()) {
   const levels = cleanLevels(raw.levels);
   const limit = (v, lo, hi, def) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.round(v))) : def);
   return {
-    id, name: clip(raw.name, 24), kind: 'uci', needs: 'uci', extra: true,
+    id, name: clip(raw.name, 24), short: clip(isText(raw.short) ? raw.short : raw.name.trim().split(/\s+/)[0], 10), kind: 'uci', needs: 'uci', extra: true,
     license: clip(raw.license, 40), source: isText(raw.source) ? clip(raw.source, 200) : '',
     worker, workerType: raw.workerType === 'module' ? 'module' : 'classic',
     options: cleanOptions(raw.options), multipv: raw.multipv === true,
@@ -126,6 +130,15 @@ export function cleanExtra(raw, taken = new Set()) {
     // after maxMoveTimeMs at the latest, and the only instant stop is to end the worker and start a new one.
     stop: raw.stop !== false, maxMoveTimeMs: limit(raw.maxMoveTimeMs, 20, 5000, null),
   };
+}
+
+/**
+ * The engines whose move is shown next to the one of the picked engine. ticked is the saved choice, or null
+ * for the default. The picked engine and ids that are not installed are left out.
+ */
+export function otherEngines(registry, picked, ticked = null) {
+  return (ticked ?? DEFAULT_OTHERS).filter((id, i, all) => id !== picked && registry.has(id) && all.indexOf(id) === i)
+    .slice(0, ticked ? MAX_OTHERS : 2);
 }
 
 /** The parsed content of extra.json -> { entries, problems }. Never throws. */
@@ -208,7 +221,7 @@ export function levelValue(spec, level, advertised) {
 /** What the picker shows. states: id -> 'ready' | 'loading' | 'failed' | undefined, texts: id -> progress words. */
 export function pickerList(registry, states = {}, texts = {}) {
   return registry.list().map((e) => ({
-    id: e.id, name: e.name, kind: e.kind, hasLevels: !!e.hasLevels, license: e.license, source: e.source,
+    id: e.id, name: e.name, short: e.short ?? e.name, kind: e.kind, hasLevels: !!e.hasLevels, license: e.license, source: e.source,
     note: e.note, extra: !!e.extra, state: states[e.id] ?? '', ...(texts[e.id] ? { loadText: texts[e.id] } : {}),
   }));
 }

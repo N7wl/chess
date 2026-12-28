@@ -4,7 +4,8 @@
 // Events and payloads:
 //   pickEngine id | setLevel 0..1 | selectMove uci or null | tapSquare 'e4'
 //   setPiece { square, piece } (piece like 'wP' or 'bK', the tracker format, or null for empty)
-//   setTurn 'w' or 'b' | toggleSpeak true or false | toggleWinBar true or false | setTheme 'dark' or 'light'
+//   setTurn 'w' or 'b' | toggleSpeak true or false | toggleWinBar true or false | toggleOthers true or false
+//   setOthers [engine ids], at most 3 | setTheme 'dark' or 'light'
 //   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow, switchCamera have no payload
 // engines is the picker list: [{ id, name, hasLevels, note, license, source, state, loadText }]
 //   state 'loading' or 'failed' is shown on the row, note is the one line under the name
@@ -15,6 +16,8 @@
 //   cameraChoice { name } when the phone has more than one back camera: settings then offers "Switch camera"
 //   score { cp } or { mate } from the side at the bottom, for the thin bar at the left edge. winBar false hides the bar
 //   flash { fen, square } a short red flash on the board in the picture, the move to that square was bad. null ends it
+//   othersOn true shows what other engines would play, others [{ id, uci, san, cp | mate, reason, explain }] are their
+//   moves (null for none yet) and othersPick are the ids that take part. engines[i].short is the name on a tag
 //   suggestion.moves[i].explain  one or two sentences about the move, may arrive after the move itself
 // The camera picture and the marks on it:
 //   preview  the video element (or a canvas). It fills the screen, cut like object-fit cover.
@@ -25,10 +28,11 @@
 //   (more moves, drawn as thin white arrows) hold until the next ui.set that changes the position or the moves.
 import {
   formatScore, formatDelay, parseUci, squareToScreen, screenToSquare, fenToScreen, fenKey,
-  currentMoves, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
+  currentMoves, otherTags, shownMoves, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
 } from './format.js';
 import { drawPiece } from './pieces.js';
 import { view, waitingText, loadingView, engineAbout, licenceGroups, licenceLine, myTurn } from './views.js';
+import { MAX_OTHERS } from '../engine/registry.js';
 import { createSpeaker } from './speak.js';
 import { homography, squareQuad, moveShapes, squareAt } from './overlay-math.js';
 
@@ -73,6 +77,7 @@ export function createUI(root) {
     lineTree: null, engines: [], settings: { engineId: null, level: 1 }, timings: null, cameraStatus: '', message: '',
     boardFound: false, squares: null, preview: null, corners: null, loading: null, offlineReady: false, gameOver: null, speak: false,
     reading: false, readProblem: null, theme: 'dark', turnGuessed: false, score: null, winBar: true, flash: null,
+    othersOn: false, othersPick: [], others: null,
   };
   let sheet = null, fixSquare = null, dragging = false, now = view(state), spoken = '', treeOpen = false;
   const speaker = createSpeaker();
@@ -152,7 +157,17 @@ export function createUI(root) {
   const stripSan = el('span', 'san'), stripWhy = el('span', 'why'), stripAgree = el('span', 'agree'), stripScore = el('span', 'score');
   const wait = el('span', 'ch-wait');
   strip.append(stripSan, stripWhy, wait, stripAgree, stripScore);
-  panel.append(note, offline, strip);
+  // What the other engines would play, one small tag each, right on top of the strip. The strip stays where it is.
+  const others = el('div', 'ch-others');
+  others.setAttribute('role', 'group');
+  others.setAttribute('aria-label', 'Other engines');
+  const tags = Array.from({ length: MAX_OTHERS }, (_, i) => {
+    const b = button('', 'ch-tag', () => tapTag(i)), name = el('span'), san = el('b');
+    b.append(name, san);
+    others.append(b);
+    return { b, name, san };
+  });
+  panel.append(note, offline, others, strip);
 
   // Sheets slide up over the picture. A tap outside closes them.
   const scrim = el('div', 'ch-scrim');
@@ -172,7 +187,7 @@ export function createUI(root) {
   const grab = button('', 'ch-grab', () => openSheet(null));
   grab.setAttribute('aria-label', 'Close');
   const list = el('div', 'ch-moves');
-  const rows = [0, 1, 2].map((i) => {
+  const rows = [0, 1, 2, 3].map((i) => {      // the fourth is for the move of another engine, while it is in focus
     const b = el('button', `ch-move m${i}${i ? '' : ' best'}`);
     const san = el('span', 'san'), why = el('span', 'why'), sub = el('span', 'sub'), agree = el('span', 'agree'), score = el('span', 'score');
     b.append(san, why, sub, agree, score);
@@ -188,7 +203,7 @@ export function createUI(root) {
   const check = el('div', 'ch-check'), side = el('div', 'ch-side');
   const readBtn = button('Read again', 'ch-key ch-read', () => { openSheet(null); emit('readNow'); });   // the sheet goes, the picture is what counts now
   const nextBtn = button('Next moves', 'ch-key ch-next', () => {
-    const moves = currentMoves(state), k = focusIndex(moves);
+    const moves = shownMoves(state), k = focusIndex(moves);
     if (moves[k]) openTree(moves[k], !treeOpen);
   });
   const delay = button('', 'ch-plain ch-delay', () => openSheet('times'));
@@ -213,6 +228,15 @@ export function createUI(root) {
     ui.set({ winBar: on });
     emit('toggleWinBar', on);
   });
+  const othersBtn = lever('Other engines', 'ch-tool', () => {
+    const on = !state.othersOn;
+    ui.set({ othersOn: on });
+    emit('toggleOthers', on);
+  });
+  // Which engines take part, small chips under the switch while it is on.
+  const ticks = el('div', 'ch-ticks');
+  ticks.setAttribute('role', 'group');
+  ticks.setAttribute('aria-label', 'Which engines, at most 3');
   const themeBtn = lever('Light screen', 'ch-tool', () => {
     const theme = state.theme === 'light' ? 'dark' : 'light';
     ui.set({ theme });
@@ -223,7 +247,7 @@ export function createUI(root) {
   // only on a phone with more than one back camera. The second line says which one is in use.
   const camBtn = tool('Switch camera', '', () => emit('switchCamera'));
   camBtn.hidden = true;
-  settings.append(speakBtn, winBtn, themeBtn,
+  settings.append(speakBtn, winBtn, othersBtn, ticks, themeBtn,
     tool('Flip board', 'Put the other colour at the bottom', () => emit('flip')),
     tool('Recalibrate', 'Find and learn the board again', () => emit('recalibrate')),
     tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), camBtn, cam, licences);
@@ -298,7 +322,7 @@ export function createUI(root) {
     placeBoard();   // the small board is drawn only while its sheet is open
     // Leaving the sheet with the moves also leaves the next moves.
     if (was === 'moves' && name !== 'moves' && treeOpen) {
-      const m = currentMoves(state).find((x) => x.uci === state.selectedUci);
+      const m = shownMoves(state).find((x) => x.uci === state.selectedUci);
       if (m) openTree(m, false); else { treeOpen = false; drawTree(); }
     }
   }
@@ -332,10 +356,19 @@ export function createUI(root) {
   }
   // A tap on another move puts it in focus. A tap on the move in focus opens its next moves, one more closes them.
   function tapMove(i) {
-    const moves = currentMoves(state), m = moves[i];
+    const moves = shownMoves(state), m = moves[i];
     if (!m) return;
     if (treeOpen || focusIndex(moves) === i) { openTree(m, !treeOpen); return; }
     const uci = i ? m.uci : null;
+    ui.set({ selectedUci: uci });
+    emit('selectMove', uci);
+  }
+  // A tap on a tag puts the move of that engine in focus. One more tap goes back to the best move.
+  function tapTag(i) {
+    const t = otherTags(state)[i];
+    if (!t) return;
+    const uci = t.same || state.selectedUci === t.uci ? null : t.uci;
+    if (state.selectedUci === uci) return;
     ui.set({ selectedUci: uci });
     emit('selectMove', uci);
   }
@@ -392,6 +425,24 @@ export function createUI(root) {
     octx.fillStyle = rgba(c, thin ? 0.8 : 1); octx.fill();
   }
 
+  // The move of another engine, much weaker than the main mark: a fine white line around its two squares and one between.
+  function markQuiet(uci, orientation) {
+    const m = moveShapes(H, uci, orientation);
+    if (!m) return;
+    const fine = () => {
+      octx.lineWidth = 2.5 * unit; octx.strokeStyle = 'rgba(6, 10, 18, .35)'; octx.stroke();
+      octx.lineWidth = 1.25 * unit; octx.strokeStyle = rgba(MARK.white, 0.8); octx.stroke();
+    };
+    trace(m.from, 4); fine();
+    trace(m.to, 4); fine();
+    if (!m.arrow) return;
+    // from the start of the arrow to its tip, without a head
+    octx.beginPath();
+    octx.moveTo((m.arrow[0] + m.arrow[12]) / 2, (m.arrow[1] + m.arrow[13]) / 2);
+    octx.lineTo(m.arrow[6], m.arrow[7]);
+    fine();
+  }
+
   // The bad move: a soft red line around the board and a tint on the square he moved to. It is drawn with the marks,
   // so it stays on the board while the hand moves. When the bot has answered already only the line is left.
   const calm = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
@@ -424,7 +475,7 @@ export function createUI(root) {
   // The move to mark and whether it is the best one. Nothing while the answer is from an older look.
   function markedMove() {
     if (now.full || now.stale || !state.fen) return null;
-    const moves = currentMoves(state), k = focusIndex(moves);
+    const moves = shownMoves(state), k = focusIndex(moves);
     return moves[k] ? { uci: moves[k].uci, best: k === 0 } : null;
   }
 
@@ -459,6 +510,8 @@ export function createUI(root) {
     if (fixSquare) markSquare(fixSquare, orientation, MARK.white, 0.3);
     if (asked.others) for (const uci of asked.others) markMove(uci, orientation, MARK.white, true);
     const own = asked.uci === undefined ? markedMove() : asked.uci ? { uci: asked.uci, best: true } : null;
+    // the other engines first, so the main mark lies on top. While one of their moves is in focus it stands alone.
+    if (state.others && own && own.best && asked.uci === undefined) for (const uci of quiet) markQuiet(uci, orientation);
     if (own) markMove(own.uci, orientation, own.best ? MARK.accent : MARK.white, false);
   }
 
@@ -551,7 +604,7 @@ export function createUI(root) {
   let boardOn = false;
   function drawBoard() {
     if (!size || !boardOn) return;   // nothing to draw while the board is not on the screen
-    const moves = currentMoves(state), c = size / 8, k = focusIndex(moves), t = BOARD[state.theme === 'light' ? 'light' : 'dark'];
+    const moves = shownMoves(state), c = size / 8, k = focusIndex(moves), t = BOARD[state.theme === 'light' ? 'light' : 'dark'];
     drawBase(moves[0] ? moves[0].uci : '', t);
     ctx.lineJoin = 'round';
     for (let i = moves.length - 1; i > 0; i--) if (i !== k) arrow(moves[i].uci, t.others[i - 1], 0.075, c, t);
@@ -571,7 +624,7 @@ export function createUI(root) {
 
   // ---- the strip and the sheet with the moves ----
   function drawMoves() {
-    const moves = currentMoves(state), k = focusIndex(moves);
+    const moves = shownMoves(state), k = focusIndex(moves);
     rows.forEach((r, i) => {
       const m = moves[i];
       show(r.b, !!m);
@@ -607,6 +660,56 @@ export function createUI(root) {
     if (!m && sheet === 'moves') openSheet(null);
   }
 
+  // The tags on the strip. A move that is the same as the best one gets a small tick in place of its name.
+  let quiet = [];      // the moves that differ, each once, for the thin marks on the board
+  function readOthers() { quiet = [...new Set(otherTags(state).filter((t) => !t.same).map((t) => t.uci))]; }
+  function drawOthers() {
+    const list = otherTags(state);
+    show(others, list.length > 0 && !now.full);
+    setClass(panel, 'tagged', list.length > 0 && !now.full);
+    tags.forEach((t, i) => {
+      const o = list[i];
+      show(t.b, !!o);
+      if (!o) return;
+      setText(t.name, o.name);
+      setText(t.san, o.same ? '' : o.san || o.uci);
+      setClass(t.b, 'same', o.same);
+      const on = !o.same && state.selectedUci === o.uci;
+      setClass(t.b, 'on', on);
+      t.b.setAttribute('aria-pressed', String(on));
+      t.b.setAttribute('aria-label', o.same ? `${o.name} plays the same move` : `${o.name} plays ${o.san || o.uci}`);
+    });
+  }
+  let ticksKey = '';
+  function drawTicks() {
+    setLever(othersBtn, !!state.othersOn);
+    show(ticks, !!state.othersOn);
+    if (!state.othersOn) return;
+    const list = (state.engines || []).filter((e) => e.id !== state.settings.engineId), key = list.map((e) => `${e.id}=${e.short || e.name}`).join('|');
+    if (key !== ticksKey) {
+      ticksKey = key;
+      ticks.textContent = '';
+      for (const e of list) {
+        const b = button(e.short || e.name, 'ch-tick', () => {
+          const has = state.othersPick.includes(e.id);
+          if (!has && state.othersPick.length >= MAX_OTHERS) return;
+          const pick = has ? state.othersPick.filter((id) => id !== e.id) : [...state.othersPick, e.id];
+          ui.set({ othersPick: pick });
+          emit('setOthers', pick);
+        });
+        b.dataset.id = e.id;
+        ticks.append(b);
+      }
+    }
+    const full = state.othersPick.length >= MAX_OTHERS;
+    for (const b of ticks.children) {
+      const on = state.othersPick.includes(b.dataset.id);
+      setClass(b, 'on', on);
+      b.setAttribute('aria-pressed', String(on));
+      if (b.disabled !== (full && !on)) b.disabled = full && !on;
+    }
+  }
+
   function say() {
     const m = currentMoves(state)[0], key = m ? `${fenKey(state.fen)} ${m.uci}` : '';
     if (!key || key === spoken) return;
@@ -632,7 +735,7 @@ export function createUI(root) {
   }
   let treeKey = null, treeObj = null;
   function drawTree() {
-    const m = treeOpen ? currentMoves(state).find((x) => x.uci === state.selectedUci) : null;
+    const m = treeOpen ? shownMoves(state).find((x) => x.uci === state.selectedUci) : null;
     if (!m) treeOpen = false;
     show(tree, !!m);
     setClass(detail, 'reading', !!m);
@@ -785,9 +888,11 @@ export function createUI(root) {
       const settingsIn = 'settings' in patch;
       const position = has('fen', 'suggestion', 'orientation');
       const board = position || has('squares', 'phase', 'selectedUci');
-      const moves = has('fen', 'suggestion', 'selectedUci', 'turn', 'orientation');
+      const othersIn = has('others', 'othersOn');
+      const moves = othersIn || has('fen', 'suggestion', 'selectedUci', 'turn', 'orientation');
       const line = moves || has('lineTree');
       const eng = settingsIn || has('engines');
+      const tagsIn = moves || eng || othersIn;
       const time = 'timings' in patch;
       const loading = 'loading' in patch;
       const preview = has('preview');
@@ -799,8 +904,10 @@ export function createUI(root) {
       const winIn = has('score', 'winBar');
       const flashIn = has('flash');
       const moved = has('fen');
+      const ticksIn = has('othersOn', 'othersPick');
       Object.assign(state, patch, settingsIn ? { settings: { ...state.settings, ...patch.settings } } : null);
       if (board || moves) { asked.uci = undefined; asked.orientation = undefined; asked.others = null; }
+      if (tagsIn) readOthers();
       if (moved && sheet === 'picker') openSheet(null);
       if (preview) drawPreview();
       if (status) drawStatus();       // first, the marks and the strip follow what it says
@@ -809,6 +916,8 @@ export function createUI(root) {
       if (board) drawBoard();
       if (line) drawTree();           // before the moves, it knows whether the next moves are still open
       if (moves) drawMoves();
+      if (tagsIn || status) drawOthers();
+      if (eng || ticksIn) drawTicks();
       if (eng) drawEngines();
       if (time) drawTimings();
       if (loading) drawLoading();
@@ -837,7 +946,7 @@ export function createUI(root) {
   };
 
   openSheet(null);
-  drawStatus(); drawTree(); drawMoves(); drawEngines(); drawTimings(); drawLoading(); drawSpeak(); drawWin(); drawTheme(); drawTurn();
+  drawStatus(); drawTree(); drawMoves(); drawEngines(); drawTimings(); drawLoading(); drawSpeak(); drawWin(); drawTheme(); drawTurn(); drawOthers(); drawTicks();
   if (window.ResizeObserver) {
     new ResizeObserver(sizeOverlay).observe(stage);
     new ResizeObserver(resize).observe(boardBox);

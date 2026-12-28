@@ -17,6 +17,7 @@
 // `secondReader(boardRGBA, context)` the controller asks (controller.js, askSecond). The numbers in DEFAULTS were
 // tuned with rig/two-readers.mjs on one set of camera seeds and reported on another (docs/SPEED-REPORT.md).
 import { Chess } from '../core/chess.js';
+import { createWatch, toEvidence, addEvidence, ORDER } from './evidence.js';
 
 export const DEFAULTS = {
   bSure: 0.9,            // B is sure: no unsure square, nothing repaired, not in motion, confidence above this
@@ -326,36 +327,110 @@ export function ownReading(ctx) {
 export function createSecondReader({ readB, readA = null, options = {}, now = () => performance.now() } = {}) {
   if (!readB) throw new Error('createSecondReader needs readB');
   const arbiter = createArbiter(options);
-  const counts = { asked: 0, answered: 0, busy: 0, failed: 0, accept: 0, both: 0, B: 0, A: 0, vote: 0, again: 0, doubt: 0, hold: 0, retract: 0, msB: 0, msA: 0 };
-  let look, busy = false, last = null;
+  const watch = createWatch(), back = createWatch(), watchLog = { same: 0, move: 0, back: 0, repair: 0, wait: 0 };
+  let fuse = [], waitSince = 0, backSame = 0;
+  const agreed = new Set();      // looks learned on this screen that the trained reader has agreed with at least once
+  const counts = { asked: 0, answered: 0, busy: 0, failed: 0, accept: 0, both: 0, B: 0, A: 0, vote: 0, watch: 0, again: 0, doubt: 0, hold: 0, retract: 0, msB: 0, msA: 0 };
+  let look, busy = false, last = null, wasFollowing = false;
+
+  // No position yet: the pictures of one look are read together (reader-ml.js opts.prior). A picture that clearly shows
+  // something else on two squares starts over, then a move was played in between.
+  function together(b) {
+    const ev = toEvidence(b.probs);
+    let split = 0;
+    if (b.fused) for (let i = 0; i < 64; i++) if (b.squares[i].piece !== b.fused.squares[i].piece && b.squares[i].p > 0.9 && b.fused.squares[i].p > 0.9) split++;
+    if (split >= 2) { fuse = [ev]; return b; }
+    fuse.unshift(ev); if (fuse.length > 6) fuse.length = 6;
+    return b.fused ?? b;
+  }
+  // The board came back and the game from before is remembered: is it that position still, or a move or two later? That
+  // needs less than a full reading, and it cannot invent a piece.
+  function resume(b, ctx, st, t) {
+    if (!st.orientation || b.inMotion) return null;
+    const w = back.look({ probs: b.probs, highlight: b.tintAt, red: b.redAt, fen: st.fen, orientation: st.orientation, t });
+    backSame = w.say === 'same' ? backSame + 1 : 0;
+    const fen = w.say === 'move' && !w.flipped ? w.fen : backSame >= 2 || (backSame && w.clear === 64) ? st.fen : null;
+    if (!fen) return null;
+    fuse = []; backSame = 0;
+    return { action: 'accept', ok: true, by: 'watch', same: false, retract: false, squares: null, again: false, hard: false, looks: w.looks, fen, orientation: st.orientation, turn: fen.split(' ')[1], turnKnown: true, lastMove: w.uci ?? null, confidence: 0.95, unsureSquares: [], why: 'the game from before goes on', waitMs: 60 };
+  }
+  // A position is on the screen. Does the picture show it, or a move after it?
+  function follow(b, ctx, st, t) {
+    const w = watch.look({ probs: b.probs, highlight: b.tintAt, red: b.redAt, fen: ctx.shown, orientation: ctx.orientation, turnGuessed: !!st.turnGuessed, t });
+    watchLog[w.say]++;
+    // The tracker learned these pieces from the start position on this very screen. The trained reader only knows the sets it
+    // was taught, on another one it is sure of nonsense. So it has to agree with the tracker once before it may speak
+    // against it, and it is not believed while the quiet picture matches the tracker's own pictures of the pieces.
+    if (st.fromStart) {
+      if (w.say === 'same') agreed.add(st.look);
+      else if (st.verified || !agreed.has(st.look)) { fuse = []; waitSince = 0; return { action: 'hold', ok: false, by: null, same: false, retract: false, squares: null, again: false, hard: false, looks: w.looks, why: 'the tracker knows these pieces better', waitMs: 300 }; }
+    }
+    const base = { ok: false, by: null, same: false, retract: false, squares: null, again: false, hard: false, looks: w.looks };
+    const take = (fen, uci, why) => ({ ...base, action: 'accept', ok: true, by: 'watch', fen, orientation: ctx.orientation, turn: fen.split(' ')[1], turnKnown: true, lastMove: uci, confidence: 0.95, unsureSquares: [], why, waitMs: 60 });
+    if (w.say === 'same') { fuse = []; waitSince = 0; return { ...take(ctx.shown, null, 'the picture shows this position'), same: true, waitMs: 220 }; }
+    if (w.say === 'move') { fuse = []; waitSince = 0; return take(w.fen, w.uci, `the picture shows ${w.ucis.join(' ')}, ${w.looks} looks`); }
+    if (w.say === 'back') { fuse = []; waitSince = 0; return take(w.fen, null, 'the position before is back'); }
+    if (w.say === 'repair') {
+      const own = screenOf(ctx.shown.split(' ')[0], ctx.orientation), turn = b.turnKnown ? b.turn : ctx.shown.split(' ')[1];
+      w.at.forEach((i, k) => { own[i] = w.to[k] ? ORDER[w.to[k]] : ''; });
+      const fen = checkRules(own, ctx.orientation, turn).ok ? buildFen(own, ctx.orientation, turn, b.lastMove) : null;
+      if (fen) { fuse = []; waitSince = 0; return { ...take(fen, b.lastMove, `read wrongly before: ${w.at.map((i) => nameAt(i, ctx.orientation)).join(' ')}`), turnKnown: b.turnKnown || !st.turnGuessed }; }
+      w.squares = w.at;
+    }
+    if (w.blurred) return { ...base, action: 'hold', hard: true, why: 'the picture is too soft to say', waitMs: 40 };
+    waitSince ||= t;
+    const all = together(b), names = w.squares.map((i) => nameAt(i, ctx.orientation));
+    // Nothing that can follow explains it (three moves were missed, another game was opened). A reading of all pictures
+    // together may take over, but only when it is really another position: one or two squares that look different are
+    // much more likely a reading mistake than a position that cannot be reached.
+    if (t - waitSince > 900 && all.squares && !b.redAt.length) {
+      const own = screenOf(ctx.shown.split(' ')[0], ctx.orientation), other = fromLearned(all, arbiter.options, ctx.orientation);
+      let n = 0; if (other.sure) for (let i = 0; i < 64; i++) if (own[i] !== other.screen[i]) n++;
+      if (n >= 3) { const v = arbiter.push({ b: all, hint: ctx.orientation }); if (v.ok) { fuse = []; waitSince = 0; } return { ...v, waitMs: 30 }; }
+    }
+    // It cannot be the position on the screen and nobody knows what it is: take it off and read from scratch
+    if (t - waitSince > 2500 && names.length >= 3) { waitSince = 0; fuse = []; return { ...base, action: 'doubt', retract: true, squares: names, again: true, hard: true, why: 'the picture does not show this position' }; }
+    return { ...base, action: 'again', squares: names, again: true, hard: true, why: `does not fit on ${names.join(' ') || 'some squares'}`, waitMs: 30 };
+  }
 
   async function secondReader(board, ctx = {}) {
     if (busy) { counts.busy++; return null; }
     busy = true; counts.asked++;
     try {
-      if (ctx.look !== look) { look = ctx.look; arbiter.reset(); }
+      if (ctx.look !== look) { look = ctx.look; arbiter.reset(); watch.reset(); back.reset(); backSame = 0; fuse = []; }
       const size = Math.sqrt(board.length >> 2) | 0, t0 = now(), st = ctx.tracker ?? null;
-      const answer = Promise.resolve(readB(board, size)).then((b) => ({ b, ms: now() - t0 }));
-      const own = ownReading(ctx);
+      // While a position is followed the picture is weighed against that position and the moves that can follow it.
+      const following = !!ctx.shown && !ctx.own && !!st && st.phase !== 'searching';
+      if (following !== wasFollowing) { fuse = []; wasFollowing = following; if (following) arbiter.reset(); }
+      const answer = Promise.resolve(fuse.length ? readB(board, size, { prior: addEvidence(fuse) }) : readB(board, size)).then((b) => ({ b, ms: now() - t0 }));
+      const own = following ? null : ownReading(ctx);
       let a = null, msA = 0;
-      if (!own && readA) { const t1 = now(); try { a = readA(board); } catch { a = null; } msA = now() - t1; }
+      if (!own && !following && readA) { const t1 = now(); try { a = readA(board); } catch { a = null; } msA = now() - t1; }
       const { b, ms } = await answer;
-      const verdict = arbiter.push({ own, a, b, reason: st?.reason ?? null, hint: ctx.orientation ?? null });
+      let verdict;
+      if (following && b?.probs) verdict = follow(b, ctx, st, t0);
+      else {
+        const all = b?.probs ? together(b) : b;
+        verdict = b?.probs && !ctx.own && st?.resumable ? resume(b, ctx, st, t0) : null;
+        verdict ??= arbiter.push({ own: own ?? ownReading(ctx), a, b: all, reason: st?.reason ?? null, hint: ctx.orientation ?? null });
+      }
       counts.answered++; counts[verdict.action]++; counts.msB += ms; counts.msA += msA;
       if (verdict.ok) counts[verdict.by]++;
       if (verdict.retract) counts.retract++;
       // Nobody is sure: the next picture is asked for a little later, so a hard board does not keep the phone busy.
       // After an answer that settles it there is nothing to ask for a while (a doubt of the tracker that stays).
-      last = { ...verdict, ms: { b: ms, a: msA }, waitMs: verdict.action === 'hold' ? 60 : verdict.again ? 0 : 400 };
+      last = { ...verdict, ms: { b: ms, a: msA }, waitMs: verdict.waitMs ?? (verdict.action === 'hold' ? 60 : verdict.again ? 0 : 400) };
       return last;
     } catch (err) {
       counts.failed++;
       throw err;
     } finally { busy = false; }
   }
-  secondReader.reset = () => { arbiter.reset(); look = undefined; };
+  /** The controller asks a reader that watches every now and then while a game is followed, not only when there is a doubt. */
+  secondReader.watches = true;
+  secondReader.reset = () => { arbiter.reset(); watch.reset(); fuse = []; look = undefined; };
   /** For the debug hook: how often it was asked, who decided, and the last verdict. */
-  secondReader.stats = () => ({ ...counts, msB: counts.answered ? counts.msB / counts.answered : 0, msA: counts.answered ? counts.msA / counts.answered : 0, last: last && { action: last.action, by: last.by, why: last.why, hard: last.hard, looks: last.looks, squares: last.squares, ms: last.ms } });
+  secondReader.stats = () => ({ ...counts, watched: { ...watchLog }, msB: counts.answered ? counts.msB / counts.answered : 0, msA: counts.answered ? counts.msA / counts.answered : 0, last: last && { action: last.action, by: last.by, why: last.why, hard: last.hard, looks: last.looks, squares: last.squares, ms: last.ms } });
   secondReader.options = arbiter.options;
   return secondReader;
 }

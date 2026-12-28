@@ -47,13 +47,13 @@ export function createTracker(opts = {}) {
   let chess, fen, orientation, phase, calibrated, moves, prevMoves, dirty, pending;
   let lastA, lastB, lastMove, stable, frames, tintSeen, confirmed, confidence, T1 = 10;
   let pairKey, pairFrames, badFrames, occludedAt, occludedSent, unsureSent, badSince, tN, tA, tB, cN, rN = 0, soloKey = -1, soloFrames = 0, searchedKey;
-  let calm = false, tintChanged = false, dbg = '', reason = null, turnGuessed = false, searchSince = -1, asked = false, lastRead = -1e9, badList = [], verifiedAt = -1;
+  let uncal = 0, restless = false, calm = false, tintChanged = false, dbg = '', reason = null, turnGuessed = false, searchSince = -1, asked = false, lastRead = -1e9, badList = [], verifiedAt = -1;
 
   function clearRun() {
     moves = []; prevMoves = null; dirty = true; pending = null;
     lastA = lastB = -1; lastMove = null; stable = frames = 0; tintSeen = false; confirmed = true; confidence = 0;
     pairKey = -1; pairFrames = badFrames = 0; occludedAt = -1; occludedSent = unsureSent = false; badSince = -1; searchedKey = '';
-    reason = null; turnGuessed = false; searchSince = -1; asked = false; badList = []; tint.fill(0); tintAge.fill(0); orphanT.fill(-1e9); redT.fill(-1e9); rN = 0; soloKey = -1; verifiedAt = -1; calm = false;
+    restless = false; uncal = 0; reason = null; turnGuessed = false; searchSince = -1; asked = false; badList = []; tint.fill(0); tintAge.fill(0); orphanT.fill(-1e9); redT.fill(-1e9); rN = 0; soloKey = -1; verifiedAt = -1; calm = false;
   }
   function reset(f, o) {
     clearRun(); calibrated = false; distrusted = null;
@@ -408,6 +408,19 @@ export function createTracker(opts = {}) {
     }
   }
 
+  // How much of the highlight colour square i still shows in this frame, 0 to about 1. flags() asks for a clear yes or no
+  // per corner, this is the plain average, so a washed-out highlight still counts for something.
+  function tintLeft(i) {
+    const s = shade(i), v = s * 3, v0 = tv[v], v1 = tv[v + 1], v2 = tv[v + 2], vv = v0 * v0 + v1 * v1 + v2 * v2;
+    let sum = 0;
+    for (let q = 0, j = i * 12; q < 4; q++, j += 3) {
+      const dr = bgP[j] / gain[0] - baseP[j], dg = bgP[j + 1] / gain[1] - baseP[j + 1], db = bgP[j + 2] / gain[2] - baseP[j + 2], m = (dr + dg + db) / 3;
+      const p = tvKnown[s] && vv > 0 ? ((dr - m) * v0 + (dg - m) * v1 + (db - m) * v2) / vv : chroma1(dr, dg, db) / (2 * TINT * lightY);
+      sum += p < 0 ? 0 : p > 1 ? 1 : p;
+    }
+    return sum / 4;
+  }
+
   // How far the averaged picture of square i is from showing the given piece (0 for empty). Cached per verify.
   function D(i, code) {
     const ci = i * 13 + code;
@@ -581,7 +594,7 @@ export function createTracker(opts = {}) {
     const o = orientation;
     clearRun(); orientation = o; chess = new Chess(START); fen = START; loadPos(chess, pos);
     refresh(); phase = 'tracking'; confidence = 1; tvKnown[0] = tvKnown[1] = false; prior = null;
-    stash();
+    stash(true);
     return [{ type: 'start', fen, orientation, t }, { type: 'read', fen, orientation, turn: 'w', turnKnown: true, confidence: 1, unsureSquares: [], source: 'start', look: library[active].name, t }];
   }
   const blindCount = () => { let n = 0; for (let i = 0; i < 64; i++) n += blind[i]; return n; };
@@ -614,8 +627,9 @@ export function createTracker(opts = {}) {
   // how different two boards are: dark square over light square per colour channel, which no exposure changes
   const sigDist = (a, b) => Math.abs(a[3] / a[0] - b[3] / b[0]) + Math.abs(a[4] / a[1] - b[4] / b[1]) + Math.abs(a[5] / a[2] - b[5] / b[2]);
   // keep the looks just learned from a start position, in place of an older entry for the same board
-  function stash() {
-    const e = { kind: 'learned', ...snapshot(), used: ++uses };
+  // start: they were learned from a start position the tracker saw by itself, so it is certain which piece is which
+  function stash(start = false) {
+    const e = { kind: 'learned', start, ...snapshot(), used: ++uses };
     let k = library.findIndex((x) => x.kind === 'learned' && x.S === S && sigDist(x.sb, e.sb) < 0.06);
     if (k < 0) {
       const mine = library.filter((x) => x.kind === 'learned');
@@ -940,6 +954,13 @@ export function createTracker(opts = {}) {
         return [...moved, { type: 'read', fen, orientation, turn: fen.split(' ')[1], t, ...extra, turnKnown: true, kept: true }];
       }
     }
+    if (old && old.orientation === o && known && phase !== 'searching') {
+      // the position from before our last move is back: the move is taken back, the game stays
+      flush();
+      const undone = chess.undo();
+      if (undone && chess.fen().split(' ').slice(0, 2).join(' ') === f.split(' ').slice(0, 2).join(' ')) { resync(); return [{ type: 'takeback', fen, t }]; }
+      if (undone) chess.move(undone.san);
+    }
     reset(f, o); prior = null; confidence = extra.confidence; lastMove = extra.lastMove;
     turnGuessed = !known; if (turnGuessed) reason = 'turn-guessed';
     return [{ type: 'start', fen, orientation, t, joined: true, turn: fen.split(' ')[1], turnKnown: known, turnGuessed, confidence }, { type: 'read', fen, orientation, turn: fen.split(' ')[1], t, ...extra, kept: false }];
@@ -999,6 +1020,7 @@ export function createTracker(opts = {}) {
   }
 
   // the two highlighted squares were premove squares a moment ago, and it is still the bot's turn (the user sits at the bottom)
+  let newest = null;
   const firedPremove = (t) => t - redT[tA] < 900 && t - redT[tB] < 900 && fen.split(' ')[1] !== orientation[0];
 
   const NONE = Object.freeze([]);
@@ -1031,13 +1053,19 @@ export function createTracker(opts = {}) {
     }
     if (dirty) refresh();
     if (!calibrated) {
-      if (stable < SETTLE) return NONE;
-      if (haveLooks) rebaseFromPicture(); else { calibrate(); stash(); }
+      // a hand that never holds still must not keep a known game from being followed
+      if (stable < SETTLE && !(haveLooks && ++uncal > 3)) return NONE;
+      uncal = 0;
+      // The last move is known: only its two squares carry a highlight. A lamp mirrored in the glass must not count as one.
+      if (haveLooks) rebaseFromPicture(lastMove ? [sqIdx(lastMove.slice(0, 2)), sqIdx(lastMove.slice(2, 4))] : undefined); else { calibrate(); stash(); }
       flags();
       if (tN === 2) { lastA = tA; lastB = tB; tintSeen = true; }
+      else if (lastMove && tint[sqIdx(lastMove.slice(0, 2))] + tint[sqIdx(lastMove.slice(2, 4))] === 1) { lastA = sqIdx(lastMove.slice(0, 2)); lastB = sqIdx(lastMove.slice(2, 4)); tintSeen = true; }
       return NONE;
     }
     flags();
+    newest = d;
+    restless = cN > 2 || (tN > 0 && !(lastA >= 0 && tint[lastA] === 1 && tint[lastB] === 1 && tN === 2));
     settle(d, moved || tintChanged);   // a highlight that comes or goes is a change even when no pixel in a square centre moved
 
     // something covers the board, keep the game and wait
@@ -1083,6 +1111,12 @@ export function createTracker(opts = {}) {
       if (idx >= 0) {
         // sharing a square with the old highlight may be a half drawn screen, so look twice
         const shares = tA === lastA || tA === lastB || tB === lastA || tB === lastB;
+        // A clicked piece lights up too. When the old move ended where this one would capture and its first square only
+        // looks dark because the camera washed it out, that is a click on a piece and not a move: wait for a clear picture.
+        const other = !shares ? -1 : lastA === tA || lastA === tB ? lastB : lastA;
+        // (only the player at the bottom clicks, a move of the other side is never held up)
+        const player = (fen.split(' ')[1] === 'w') === (orientation === 'white');
+        if (other >= 0 && player && tintLeft(other) > 0.22) return NONE;
         if (!(DOUBLE && shares) || pairFrames >= 2) { tintSeen = true; turnGuessed = false; return [apply(moves[idx], t, true, shares ? 0.9 : 0.95)]; }
         return NONE;
       }
@@ -1171,7 +1205,7 @@ export function createTracker(opts = {}) {
   /** The looks learned from start positions (up to four board themes), for localStorage. Built-in looks are not included. */
   function exportCalibration() {
     syncActive();
-    const themes = library.filter((e) => e.kind === 'learned').map((e) => ({ S: e.S, lightY: e.lightY, sb: round(e.sb), tv: round(e.tv), tvKnown: [...e.tvKnown], has: [...e.has], P: round(e.P, 1), A: round(e.A, 100), E: round(e.E, 1), used: e.used, name: e.name }));
+    const themes = library.filter((e) => e.kind === 'learned').map((e) => ({ start: !!e.start, S: e.S, lightY: e.lightY, sb: round(e.sb), tv: round(e.tv), tvKnown: [...e.tvKnown], has: [...e.has], P: round(e.P, 1), A: round(e.A, 100), E: round(e.E, 1), used: e.used, name: e.name }));
     return themes.length ? { v: 3, themes } : null;
   }
   function importCalibration(o) {
@@ -1182,7 +1216,7 @@ export function createTracker(opts = {}) {
       if (!(e.S > 0) || e.sb?.length !== 6 || e.has?.length !== 26 || e.P?.length !== 26 * SS * 3 || e.A?.length !== 26 * SS || e.E?.length !== 2 * SS * 3) continue;
       if (!N) resize(e.S * 8);
       if (e.S !== S) continue;
-      const x = { kind: 'learned', S: e.S, lightY: e.lightY, sb: Float32Array.from(e.sb), tv: Float32Array.from(e.tv ?? [0, 0, 0, 0, 0, 0]), tvKnown: [!!e.tvKnown?.[0], !!e.tvKnown?.[1]], has: Uint8Array.from(e.has), P: Float32Array.from(e.P), A: Float32Array.from(e.A), E: Float32Array.from(e.E), used: e.used ?? 0, name: e.name ?? 'learned' };
+      const x = { kind: 'learned', start: e.start === true, S: e.S, lightY: e.lightY, sb: Float32Array.from(e.sb), tv: Float32Array.from(e.tv ?? [0, 0, 0, 0, 0, 0]), tvKnown: [!!e.tvKnown?.[0], !!e.tvKnown?.[1]], has: Uint8Array.from(e.has), P: Float32Array.from(e.P), A: Float32Array.from(e.A), E: Float32Array.from(e.E), used: e.used ?? 0, name: e.name ?? 'learned' };
       const at = library.findIndex((y) => y.kind === 'learned' && sigDist(y.sb, x.sb) < 0.06);
       if (at >= 0) library[at] = x; else library.push(x);
       uses = Math.max(uses, x.used); n++;
@@ -1197,11 +1231,24 @@ export function createTracker(opts = {}) {
   reset(opts.fen, opts.orientation);
   return {
     push, reset, take, readNow, readBoard: () => readBoard(false), lookAgain, exportLook, addLook,
+    /**
+     * The second reader looked at the picture and it shows the position we follow. A doubt is over, and when the light
+     * changed so much that the square colours no longer fit, they are taken from the newest picture.
+     */
+    agree() {
+      if (phase === 'searching' || !calibrated || !newest || !N) return;
+      const odd = cN > 6 || tN > 8 || phase === 'lost';
+      if (phase === 'unsure' || phase === 'lost') { phase = 'tracking'; reason = turnGuessed ? 'turn-guessed' : null; }
+      badList = []; badSince = -1; badFrames = 0; occludedAt = -1; occludedSent = false;
+      if (odd) { for (let p = 0, j = 0; j < acc.length; p += 4, j += 3) { acc[j] = newest[p]; acc[j + 1] = newest[p + 1]; acc[j + 2] = newest[p + 2]; } stable = 0; rebaseFromPicture(lastA >= 0 ? [lastA, lastB] : []); }
+    },
     /** The second reader says this position is not what the picture shows: while searching, do not take it again for 3 seconds. */
     distrust(f) { distrusted = f ? f.split(' ')[0] : null; distrustedAt = lastT; },
     looks: () => library.map((e) => ({ name: e.name, kind: e.kind })),
     _debug: () => ({ dbg, stable, noiseQ: median(dq), tN, tA, tB, cN, T1, bad: [...mm].map((v, i) => v ? idxSq(i) : null).filter(Boolean), gain: [...gain], tv: [...tv], tvKnown: [...tvKnown], D, classify, bestC, bestD, pos }),
-    state: () => ({ phase, fen, orientation, turn: fen.split(' ')[1], lastMove, confidence, reason, turnGuessed, turnKnown: !turnGuessed, squares: badList, hasLooks: library.length > 0, look: active >= 0 ? library[active].name : null }),
+    // verified: within the last moments the quiet picture matched the followed position square by square
+    // fromStart: the looks in use were learned from a start position
+    state: () => ({ fromStart: !!library[active]?.start, verified: phase === 'tracking' && verifiedAt >= 0 && lastT - verifiedAt < 700, restless, resumable: phase === 'searching' && !!prior, phase, fen, orientation, turn: fen.split(' ')[1], lastMove, confidence, reason, turnGuessed, turnKnown: !turnGuessed, squares: badList, hasLooks: library.length > 0, look: active >= 0 ? library[active].name : null }),
     setPiece(square, piece) {
       flush(); chess.remove(square);
       if (piece) chess.put({ color: piece[0], type: piece[1].toLowerCase() }, square);

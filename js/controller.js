@@ -19,7 +19,8 @@
 // What the screen gets besides the position: boardFound, corners (camera pixels, on every frame they change, through
 // ui.setOverlay when the screen has it), reading, readProblem ('unknown-look', 'no-board', 'unclear'), squares
 // (doubtful squares), turnGuessed, score (the Stockfish score from the user's side), flash { fen, square } when the
-// user's own move was bad, and suggestion.moves[i].reason and .explain.
+// user's own move was bad, others (what the other engines would play, only while that switch is on), and
+// suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
 import { createFollower } from './vision/follow.js';
 import { createGameLine } from './core/game-line.js';
@@ -47,6 +48,7 @@ export function createController({
   let current = { ...settings };
   let fen = null, orientation = null, phase = 'searching';
   let suggestion = null, selectedUci = null;
+  let others = null;        // [{ id, uci, san, cp | mate, pv, reason?, explain? }] for the shown position, or null
   let generation = 0;       // goes up when the shown position changes, so late answers can be dropped
   let running = false, disposed = false;
   const history = [], looks = [];
@@ -261,6 +263,18 @@ export function createController({
     }
     return { reason, explain: text };
   }
+  // The same for the moves of the other engines. A move that is among the shown ones needs no words of its own.
+  function dressOthers(list, prev = null) {
+    const best = suggestion?.moves?.[0] ?? null;
+    let changed = false;
+    const out = list.map((m) => {
+      const w = words.get(wordKey(fen, m, best)) ?? prev?.find((p) => p.uci === m.uci);
+      if (!w || (w.reason === m.reason && w.explain === m.explain)) return m;
+      changed = true;
+      return { ...m, reason: w.reason, explain: w.explain };
+    });
+    return changed ? out : list;
+  }
   // One move per turn of the event loop, so camera frames get in between.
   function queueWords() {
     const g = generation;
@@ -269,12 +283,19 @@ export function createController({
       if (g !== generation || !s?.moves?.length) return;
       const f = s.fen ?? fen, best = s.moves[0];
       const i = s.moves.findIndex((m, k) => !words.has(wordKey(f, m, k ? best : null)));
-      if (i < 0) return;
-      const m = s.moves[i];
+      const other = i < 0 ? others?.find((o) => !s.moves.some((m) => m.uci === o.uci) && !words.has(wordKey(f, o, best))) : null;
+      if (i < 0 && !other) return;
+      const m = other ?? s.moves[i];
       let lastMove = null;
       try { lastMove = tracker.state().lastMove ?? null; } catch { /* not known */ }
       if (words.size > 400) words.clear();
       words.set(wordKey(f, m, i ? best : null), makeWords(f, m, i ? best : null, s.moves, lastMove));
+      if (other) {
+        const o = dressOthers(others);
+        if (o !== others) { others = o; ui.set({ others }); }
+        later(step);
+        return;
+      }
       const d = dress(s);
       if (d !== s) { suggestion = d; ui.set({ suggestion }); }
       later(step);
@@ -299,10 +320,12 @@ export function createController({
   function showPosition(newFen, newOrientation, played = null) {
     const prev = newFen === fen ? suggestion : null;   // the same position again: what is shown stays valid
     const side = orientation, had = fen;
+    const drop = others && (newFen !== fen || (newOrientation ?? side) !== side);
     const best = played?.mine ? brain.known?.(played.from.fen)?.best ?? null : null;
     fen = newFen;
     orientation = newOrientation ?? orientation ?? 'white';
     selectedUci = null;
+    if (drop) others = null;
     generation++;
     const t0 = now();
     suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w', from: played?.from }) ?? (prev?.fen === fen ? prev : null), prev);
@@ -313,7 +336,7 @@ export function createController({
     check = best ? { g: generation, t: t0, best, square: played.from.uci.slice(2, 4) } : null;
     const t1 = now();
     ui.set(status({
-      fen, orientation, turn: fen.split(' ')[1], score, ...(flashed && !played?.from && { flash: null }),
+      fen, orientation, turn: fen.split(' ')[1], score, ...(flashed && !played?.from && { flash: null }), ...(drop && { others: null }),
       suggestion, selectedUci: null, lineTree: null, message: '',
     }));
     const t2 = now();
@@ -361,7 +384,7 @@ export function createController({
   // shows), retract (the readers are sure of different positions, nothing may be shown), squares, again.
   // askSecond(read) checks a reading the tracker took. askSecond(null) is called once a frame while there is
   // something to ask: no reading yet, a doubt of the tracker, or a check that wants one more picture.
-  let asking = false, unchecked = null, uncheckedAt = 0, askAfter = 0;
+  let asking = false, unchecked = null, uncheckedAt = 0, askAfter = 0, calm = false;
   function askSecond(own) {
     if (own) { unchecked = own; uncheckedAt = generation; } else if (unchecked && uncheckedAt !== generation) unchecked = null;
     own = unchecked;
@@ -375,9 +398,10 @@ export function createController({
       if (unchecked === own && (g !== generation || !r?.again)) unchecked = null;
       if (disposed || !r || g !== generation || l !== look || !inView) return;      // the screen moved on while it read
       askAfter = now() + (r.waitMs ?? 0);
-      if (l) { l.by = r.by ?? l.by ?? null; l.second = r.action; }
+      if (l) { if (!(r.same && r.by === 'watch' && l.by)) l.by = r.by ?? l.by ?? null; l.second = r.action; }
       if (r.ok && r.fen) {
-        if (r.same) { if (squares && !fromTracker) { squares = null; sendStatus(); } return; }      // both say what the screen shows
+        calm = !!r.same;
+        if (r.same) { tracker.agree?.(); if (squares && !fromTracker) { squares = null; sendStatus(); } return; }      // both say what the screen shows
         // the tracker goes on from this reading, and keeps the game when the reading fits it
         const ev = tracker.take ? tracker.take(r.fen, r.orientation, r) : (tracker.reset(r.fen, r.orientation), []);
         const st = tracker.state(), e = ev.find((x) => x.type === 'read');
@@ -550,7 +574,10 @@ export function createController({
       // reason to say so on the screen, that waits until the board has been in the picture for a while (below).
       if (!UNKNOWN_LOOK.has(trouble.reason)) { squares = trouble.squares?.length ? trouble.squares : null; fromTracker = true; }
     } else if (fromTracker && phase !== 'unsure') { squares = null; fromTracker = false; }   // the tracker found its way again
-    if (secondReader && shot && inView && (unchecked || phase === 'searching' || (phase === 'unsure' && fromTracker))) askSecond(null);
+    // a reader that watches looks at the followed game now and then, and at once when the tracker sees something it cannot explain
+    const watching = secondReader?.watches && phase !== 'searching';
+    if (watching && calm && state.restless) { calm = false; askAfter = 0; }
+    if (secondReader && shot && inView && (unchecked || watching || phase === 'searching' || (phase === 'unsure' && fromTracker))) askSecond(null);
     if (inView && phase === 'searching') {
       if (!problem) {
         reading = true;
@@ -589,9 +616,10 @@ export function createController({
     phase = s.phase;
     if (s.fen && phase !== 'searching') showPosition(s.fen, s.orientation);
     else {
-      fen = null; suggestion = null; selectedUci = null; score = null; scoreNow = false; check = null; generation++;
+      const drop = others && { others: null };
+      fen = null; suggestion = null; selectedUci = null; others = null; score = null; scoreNow = false; check = null; generation++;
       if (s.orientation) orientation = s.orientation;
-      ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '' }));
+      ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '', ...drop }));
     }
   }
 
@@ -691,6 +719,15 @@ export function createController({
     queueWords();
   });
 
+  // Comes after the moves, one engine at a time. An empty list means the switch went off or nothing is known.
+  brain.on('others', (o) => {
+    if (disposed || !o || o.fen !== fen) return;      // about an older position
+    if (!o.list.length && !others) return;
+    others = o.list.length ? dressOthers(o.list, others) : null;
+    ui.set({ others });
+    if (others) queueWords();
+  });
+
   brain.on('score', (s) => {
     if (disposed || !s || s.fen !== fen) return;
     scoreNow = true;
@@ -748,7 +785,7 @@ export function createController({
     load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter, checks, skips, fallbacks }),
     /** What the marks on the camera picture are drawn from right now. */
     overlay: () => ({ corners: shownCorners, orientation, uci: phase !== 'searching' && inView ? (selectedUci ?? suggestion?.moves?.[0]?.uci ?? null) : null }),
-    state: () => ({ phase, fen, orientation, suggestion, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
+    state: () => ({ phase, fen, orientation, suggestion, others, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
     dispose() { running = false; disposed = true; brain.dispose(); },
   };
 }
