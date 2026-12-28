@@ -15,5 +15,8 @@ The chess engines run as separate programs in their own workers. The app talks t
 | ONNX Runtime Web | MIT | https://github.com/microsoft/onnxruntime |
 | chess.js | BSD-2-Clause | https://github.com/jhlywa/chess.js |
 | Inter typeface | SIL Open Font License 1.1 | https://github.com/rsms/inter |
+| "cburnett" chess pieces by Colin M.L. Burnett (https://en.wikipedia.org/wiki/User:Cburnett) | GPL-2.0-or-later | https://github.com/lichess-org/lila, folder `public/piece/cburnett` |
+
+Where the cburnett pieces are used. The 12 drawings are in `rig/sim/art/cburnett/`, unchanged, for the test rig only, and are not part of the site. The look named `cburnett` in `app/js/vision/looks.js` is a small table of numbers made from a picture of these pieces. The trained board reader in `app/models/squares/` has seen pictures made with them, next to other piece sets, and holds only its own weights. The author and licence are the ones that `COPYING.md` of the Lichess repository gives for this folder. The colours and measures of the Lichess board in `app/js/vision/marks.js` and `rig/sim/screen.mjs` were read from the Lichess style sheets (AGPL-3.0-or-later), no code or picture of the board was copied.
 
 The full text of the GPL version 3 is in `LICENSES/GPL-3.0.txt`. Licence texts that came with a part sit next to it in `vendor/` and `engines/`.

@@ -4,6 +4,7 @@
 // See docs/READER-ML.md for what it was tested on and how to add a piece set.
 import MODEL from '../../models/squares/squares-v1.js';
 import { toEvidence } from './evidence-math.js';
+import { boardOf, marksOn, kindOf } from './marks.js';
 
 export const CLASSES = [null, 'wP', 'wN', 'wB', 'wR', 'wQ', 'wK', 'bP', 'bN', 'bB', 'bR', 'bQ', 'bK'];
 const NC = 13, WP = 1, WK = 6, BP = 7, BK = 12;
@@ -294,24 +295,32 @@ function squareColours(rgba, N) {
   }
   return out;
 }
-/** Squares whose colour is tinted away from the other squares of their shade (the last-move highlight). */
+/**
+ * Squares whose colour is tinted away from the other squares of their shade (the last-move highlight). red gets the squares
+ * that carry another mark: a premove, a king in check, and on a Lichess board a clicked piece.
+ */
 export function tintedSquares(rgba, N, red = null) {
   const col = squareColours(rgba, N), gain = boardGain(rgba, N), base = [[0, 0, 0], [0, 0, 0]], list = [];
   for (const sh of [0, 1]) for (let c = 0; c < 3; c++) {
     const a = []; for (let i = 0; i < 64; i++) if ((((i & 7) + (i >> 3)) & 1) === sh) a.push(col[i * 3 + c]);
     base[sh][c] = a.sort((x, y) => x - y)[16];
   }
+  // the square colours as a camera shows them, light first (the board may be a whole square off in a bad picture: then marks stays null)
+  const six = [...base[0], ...base[1]], board = boardOf(six), marks = board && marksOn(board, six);
   const all = [];
   for (let i = 0; i < 64; i++) {
     const b = base[((i & 7) + (i >> 3)) & 1], d = [col[i * 3] - b[0], col[i * 3 + 1] - b[1], col[i * 3 + 2] - b[2]], m = (d[0] + d[1] + d[2]) / 3;
     // a tint changes the colour, glare and shadow only change the brightness: take the brightness part out
     const t = (Math.abs(d[0] - m) + Math.abs(d[1] - m) + Math.abs(d[2] - m)) * gain;      // as it would be at normal brightness
     if (d[0] - m > 14 && d[1] - m < -0.2 * (d[0] - m)) { red?.push(i); continue; }      // the red of a premove is not the last move
-    all.push({ i, t, d: [d[0] - m, d[1] - m, d[2] - m] });
+    const kind = marks && t > 14 ? kindOf(marks, ((i & 7) + (i >> 3)) & 1, d[0] - m, d[1] - m, d[2] - m, m) : null;
+    if (kind === 'premove' || kind === 'selected') { red?.push(i); continue; }
+    if (marks && kind !== 'last' && t > 22) continue;      // glare or a shadow: on this board the highlight is known
+    all.push({ i, t, d: [d[0] - m, d[1] - m, d[2] - m], last: kind === 'last' });
   }
   // A clear highlight is over 48. A real camera washes it out, so when fewer than two squares are that clear, a lower
   // limit is tried: as low as the quiet of the other squares allows. It only counts when exactly two squares stand out.
-  for (const x of all) if (x.t > 48) list.push(x);
+  for (const x of all) if (x.t > (x.last ? 34 : 48)) list.push(x);
   if (list.length < 2) {
     const noise = all.map((x) => x.t).sort((a, b) => b - a)[8] ?? 0, low = all.filter((x) => x.t > Math.max(22, 2 * noise));
     if (low.length === 2) return low;

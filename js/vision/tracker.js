@@ -10,6 +10,7 @@
 // whole board from zero to join a game that is already running (readBoard).
 import { Chess } from '../core/chess.js';
 import { LOOKS as BUILT_IN } from './looks.js';
+import { boardOf, marksOn, kindOf } from './marks.js';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const LETTERS = ' PNBRQKpnbrqk';
@@ -41,6 +42,10 @@ export function createTracker(opts = {}) {
   // learned looks
   const sb = new Float32Array(6);          // light and dark square colour when the looks were learned
   const tv = new Float32Array(6), tvKnown = [false, false];   // highlight colour shift per square shade
+  // marks: what this page paints besides the last move, when the board is one that vision/marks.js knows. seeded: the
+  // highlight colour is the one expected on that board and was not seen yet. tint: 1 the last move, 2 a premove, 3 a
+  // clicked piece or a king in check (of 2 and 3 nothing follows, and what stands there is not checked)
+  let marks = null; const seeded = [false, false];
   const has = new Uint8Array(26), src = new Int8Array(26).fill(-1);
   let N = 0, S = 0, acc = null, tplP = null, tplA = null, Eoff = null, lightY = 200, haveLooks = false;
 
@@ -217,6 +222,16 @@ export function createTracker(opts = {}) {
     return Math.abs(r - r0 * f) + Math.abs(g - g0 * f) + Math.abs(b - b0 * f);
   }
 
+  // the board is known by its colours: what the last move, a premove and a clicked piece look like on it
+  function seedMarks() {
+    const board = boardOf(sb);
+    marks = board && marksOn(board, sb);
+    for (let s = 0; s < 2; s++) {
+      if (!marks && seeded[s]) tvKnown[s] = false;
+      seeded[s] = !!marks && !tvKnown[s];
+      if (seeded[s]) { tv.set(marks.last[s], s * 3); tvKnown[s] = true; }
+    }
+  }
   function buildSrc() {
     for (let c = 1; c < 13; c++) for (let s = 0; s < 2; s++) {
       let j = has[c * 2 + s] ? c * 2 + s : has[c * 2 + 1 - s] ? c * 2 + 1 - s : -1;
@@ -327,15 +342,19 @@ export function createTracker(opts = {}) {
       const s = j & 1, o = j * SS * 3, e = s * SS * 3;
       for (let t = 0; t < SS; t++) { const u = 1 - tplA[j * SS + t]; for (let c = 0; c < 3; c++) tplP[o + t * 3 + c] -= u * (sb[s * 3 + c] + Eoff[e + t * 3 + c]); }
     }
-    buildSrc();
+    buildSrc(); seedMarks();
     calibrated = haveLooks = true;
   }
 
-  // the background of square i, against the plain colour of its shade, is the red of a premove
+  // the background of square i, against the plain colour of its shade, is painted, but not for the last move: the red of a
+  // premove or of a king in check, or a mark that only this board has
   function isRed(i, now) {
     const k = i * 3, s = shade(i) * 3;
     const dr = (abg[k] - now[s]) / gain[0], dg = (abg[k + 1] - now[s + 1]) / gain[1], db = (abg[k + 2] - now[s + 2]) / gain[2], m = (dr + dg + db) / 3;
-    return !burnt(k) && dr - m > 0.12 * lightY && dg - m < -0.2 * (dr - m);
+    if (burnt(k)) return false;
+    if (dr - m > 0.12 * lightY && dg - m < -0.2 * (dr - m)) return true;
+    const kind = marks && kindOf(marks, s / 3, dr - m, dg - m, db - m, m);
+    return kind === 'premove' || kind === 'selected';
   }
   // Known looks, new camera placement: take the square colours from the picture in front of us
   function rebaseFromPicture(only) {
@@ -379,25 +398,32 @@ export function createTracker(opts = {}) {
   function flags() {
     exposure(bg, base);
     const lim = TINT * lightY, big = 0.2 * lightY, g0 = 1 / gain[0], g1 = 1 / gain[1], g2 = 1 / gain[2];
-    tN = cN = rN = 0; tA = tB = -1; tintChanged = false;
+    tN = cN = rN = 0; tA = tB = -1; tintChanged = false; let lastRed = -1;
     // the red of a premove (or of a square marked by hand) is not the highlight of a played move
     const redLim = 0.12 * lightY, tintIsRed = (tvKnown[0] && tv[0] > 0 && tv[1] < -0.2 * tv[0]) || (tvKnown[1] && tv[3] > 0 && tv[4] < -0.2 * tv[3]);
     for (let i = 0, k = 0; i < 64; i++, k += 3) {
       const s = shade(i), was = tint[i], v = s * 3, known = tvKnown[s];
       const v0 = tv[v], v1 = tv[v + 1], v2 = tv[v + 2], vv = v0 * v0 + v1 * v1 + v2 * v2 || 1, va = Math.abs(v0) + Math.abs(v1) + Math.abs(v2);
       const need = known ? (was ? 0.35 : 0.6) : (was ? 0.8 : 1) * lim;
-      let hits = 0, reds = 0;
+      let hits = 0, reds = 0, pre = 0, sel = 0;
       for (let q = 0, j = i * 12; q < 4; q++, j += 3) {
         const dr = bgP[j] * g0 - baseP[j], dg = bgP[j + 1] * g1 - baseP[j + 1], db = bgP[j + 2] * g2 - baseP[j + 2];
         const m = (dr + dg + db) / 3, cr = dr - m, cg = dg - m, cb = db - m;
         if (cr > redLim && cg < -0.2 * cr && !tintIsRed) { reds++; continue; }
+        if (marks) {
+          const kind = kindOf(marks, s, cr, cg, cb, m);
+          if (kind === 'premove') { pre++; continue; }
+          if (kind === 'selected') { sel++; continue; }
+          if (seeded[s]) { if (kind === 'last') hits++; continue; }       // never seen yet: anything close to what is expected counts
+        }
         if (known) {
           const p = (cr * v0 + cg * v1 + cb * v2) / vv;
           if (p > need && Math.abs(cr - p * v0) + Math.abs(cg - p * v1) + Math.abs(cb - p * v2) < 0.6 * va * (p > 1 ? p : 1)) hits++;
         } else if (Math.abs(cr) + Math.abs(cg) + Math.abs(cb) > need) hits++;
       }
       const on = hits >= 2;
-      if (reds >= 2) { if (was !== 2) tintChanged = true; tint[i] = 2; redT[i] = lastT; rN++; continue; }
+      if (reds >= 2 || pre >= 2 || (pre && sel && pre >= sel)) { if (was < 2) tintChanged = true; tint[i] = 2; if (reds >= 2) lastRed = i; rN++; continue; }
+      if (sel >= 2 || (pre && sel)) { if (was < 2) tintChanged = true; tint[i] = 3; continue; }
       if (on !== (was === 1)) tintChanged = true;
       if (on) { tint[i] = 1; tN++; if (tA < 0) tA = i; else tB = i; }
       else {
@@ -406,6 +432,9 @@ export function createTracker(opts = {}) {
         if (Math.abs(dr - m) + Math.abs(dg - m) + Math.abs(db - m) > 1.5 * lim || Math.abs(m) > big) cN++;
       }
     }
+    // a premove is two squares. One red square with a king on it is a king in check.
+    if (rN === 1 && lastRed >= 0 && tint[lastRed] === 2 && (pos[lastRed] === 6 || pos[lastRed] === 12)) { tint[lastRed] = 3; rN = 0; }
+    if (rN) for (let i = 0; i < 64; i++) if (tint[i] === 2) redT[i] = lastT;
   }
 
   // How much of the highlight colour square i still shows in this frame, 0 to about 1. flags() asks for a clear yes or no
@@ -458,7 +487,7 @@ export function createTracker(opts = {}) {
   }
   // Does square i show the given content well enough
   function okSq(i, code) {
-    if (tint[i] === 2) return true;
+    if (tint[i] > 1) return true;
     const d = D(i, code);
     if (d <= T1 || blind[i]) return true;
     classify(i);
@@ -501,7 +530,8 @@ export function createTracker(opts = {}) {
       const k = i * 3, s = shade(i), v = s * 3;
       const dr = abg[k] / gain[0] - abase[k], dg = abg[k + 1] / gain[1] - abase[k + 1], db = abg[k + 2] / gain[2] - abase[k + 2], m = (dr + dg + db) / 3;
       if (chroma1(dr, dg, db) < TINT * lightY) continue;
-      const a = tvKnown[s] ? 0.3 : 1;
+      const a = tvKnown[s] && !seeded[s] ? 0.3 : 1;
+      seeded[s] = false;
       tv[v] += a * (dr - m - tv[v]); tv[v + 1] += a * (dg - m - tv[v + 1]); tv[v + 2] += a * (db - m - tv[v + 2]); tvKnown[s] = true;
     }
   }
@@ -513,7 +543,7 @@ export function createTracker(opts = {}) {
     let best = null, bs = Infinity, second = Infinity;
     for (const m of list) {
       let v = 0;
-      for (let j = 0; j < m.set.length; j += 2) { const s = m.set[j]; if (tint[s] !== 2) v += D(s, m.set[j + 1]) - D(s, from[s]); }
+      for (let j = 0; j < m.set.length; j += 2) { const s = m.set[j]; if (tint[s] < 2) v += D(s, m.set[j + 1]) - D(s, from[s]); }
       if (v < bs) { second = bs; bs = v; best = m; } else if (v < second) second = v;
     }
     if (!best || bs >= 0) return null;
@@ -593,7 +623,7 @@ export function createTracker(opts = {}) {
     }
     const o = orientation;
     clearRun(); orientation = o; chess = new Chess(START); fen = START; loadPos(chess, pos);
-    refresh(); phase = 'tracking'; confidence = 1; tvKnown[0] = tvKnown[1] = false; prior = null;
+    refresh(); phase = 'tracking'; confidence = 1; tvKnown[0] = tvKnown[1] = false; seedMarks(); prior = null;
     stash(true);
     return [{ type: 'start', fen, orientation, t }, { type: 'read', fen, orientation, turn: 'w', turnKnown: true, confidence: 1, unsureSquares: [], source: 'start', look: library[active].name, t }];
   }
@@ -622,7 +652,7 @@ export function createTracker(opts = {}) {
   const snapshot = () => ({ S, lightY, sb: sb.slice(), tv: tv.slice(), tvKnown: [...tvKnown], has: has.slice(), P: tplP.slice(), A: tplA.slice(), E: Eoff.slice() });
   function restoreLook(e) {
     lightY = e.lightY; sb.set(e.sb); tv.set(e.tv); tvKnown[0] = e.tvKnown[0]; tvKnown[1] = e.tvKnown[1];
-    has.set(e.has); tplP.set(e.P); tplA.set(e.A); Eoff.set(e.E); buildSrc(); haveLooks = true;
+    has.set(e.has); tplP.set(e.P); tplA.set(e.A); Eoff.set(e.E); buildSrc(); seeded[0] = seeded[1] = false; seedMarks(); haveLooks = true;
   }
   // how different two boards are: dark square over light square per colour channel, which no exposure changes
   const sigDist = (a, b) => Math.abs(a[3] / a[0] - b[3] / b[0]) + Math.abs(a[4] / a[1] - b[4] / b[1]) + Math.abs(a[5] / a[2] - b[5] / b[2]);
@@ -652,7 +682,7 @@ export function createTracker(opts = {}) {
         const j = code * 2 + sh; has[j] = 1;
         tplP.set(e.P.subarray(code * SS * 3, (code + 1) * SS * 3), j * SS * 3); tplA.set(e.A.subarray(code * SS, (code + 1) * SS), j * SS);
       }
-      buildSrc(); haveLooks = true;
+      buildSrc(); seedMarks(); haveLooks = true;
     }
     e.used = ++uses; active = k;
   }
@@ -773,7 +803,9 @@ export function createTracker(opts = {}) {
     // squares that only look highlighted (glare) were read with the wrong square colour: read those again
     {
       const real = lastPair(bottom()) ?? (hot.length <= 3 ? hot : []);
-      if (hot.length > real.length) { rebaseFromPicture(real); lg.fill(1); scan(); }
+      // (a lamp makes a square brighter. One in another colour that is darker is painted, a clicked piece on a Lichess board say)
+      const sum3 = (v, k) => v[k] + v[k + 1] + v[k + 2], painted = hot.filter((i) => !real.includes(i) && sum3(abg, i * 3) < 0.88 * sum3(now, shade(i) * 3));
+      if (hot.length > real.length + painted.length) { rebaseFromPicture(real.concat(painted)); lg.fill(1); scan(); }
     }
     // chess rules: one king each, no pawn on the first or last row, at most 8 pawns and 16 pieces a side.
     // Where the first reading breaks a rule, the square in question takes its next best reading.
@@ -1159,6 +1191,9 @@ export function createTracker(opts = {}) {
     const key = tA + ',' + tB + ',' + tN + ',' + bad;
     if (key !== searchedKey || badFrames % 15 === 0) {
       searchedKey = key;
+      // a premove that takes our last move back lights up the very same two squares, with the move of the bot in between
+      const back = samePair && firedPremove(t) ? twoPly() : null;
+      if (back) { const e = apply(back[0], t, false, 0.8); refresh(); return [e, apply(moves.find((y) => y.uci === back[1].uci), t, false, 0.8)]; }
       if (!confirmed && held) {
         const m = namePromo(prevMoves, bestOf(prevMoves, prevPos));
         if (m && m.uci !== lastMove) return [correct(m, t)];
