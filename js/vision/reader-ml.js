@@ -304,6 +304,7 @@ export function tintedSquares(rgba, N) {
     const b = base[((i & 7) + (i >> 3)) & 1], d = [col[i * 3] - b[0], col[i * 3 + 1] - b[1], col[i * 3 + 2] - b[2]], m = (d[0] + d[1] + d[2]) / 3;
     // a tint changes the colour, glare and shadow only change the brightness: take the brightness part out
     const t = (Math.abs(d[0] - m) + Math.abs(d[1] - m) + Math.abs(d[2] - m)) * gain;      // as it would be at normal brightness
+    if (d[0] - m > 14 && d[1] - m < -0.2 * (d[0] - m)) continue;      // the red of a premove is not the last move
     if (t > 48) list.push({ i, t, d: [d[0] - m, d[1] - m, d[2] - m] });
   }
   return list;

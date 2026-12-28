@@ -70,7 +70,7 @@ export function createUI(root) {
     phase: 'idle', fen: null, orientation: 'white', turn: null, suggestion: null, selectedUci: null,
     lineTree: null, engines: [], settings: { engineId: null, level: 1 }, timings: null, cameraStatus: '', message: '',
     boardFound: false, squares: null, preview: null, corners: null, loading: null, offlineReady: false, gameOver: null, speak: false,
-    reading: false, readProblem: null, theme: 'dark',
+    reading: false, readProblem: null, theme: 'dark', turnGuessed: false,
   };
   let sheet = null, fixSquare = null, dragging = false, now = view(state), spoken = '', treeOpen = false;
   const speaker = createSpeaker();
@@ -269,7 +269,7 @@ export function createUI(root) {
 
   function setTurn(mine) {
     const t = mine === isBlack(state.orientation) ? 'b' : 'w';
-    ui.set({ turn: t });
+    ui.set({ turn: t, turnGuessed: false });
     emit('setTurn', t);
   }
   function openSheet(name) {
@@ -308,7 +308,8 @@ export function createUI(root) {
   }
   function drawTurn() {
     const mine = myTurn(state);
-    setText(turnBtn, mine ? 'My turn' : 'Bot turn');
+    // a question mark when the picture did not show who moved last, so the side was only guessed
+    setText(turnBtn, (mine ? 'My turn' : 'Bot turn') + (state.turnGuessed ? '?' : ''));
     show(turnBtn, !!state.fen);
     turnBtns.forEach((b, i) => { setClass(b, 'on', mine === !i); b.setAttribute('aria-pressed', String(mine === !i)); });
   }
@@ -745,6 +746,7 @@ export function createUI(root) {
       const marks = board || moves || status || 'corners' in patch;
       const speakIn = has('speak');
       const themeIn = has('theme');
+      const guess = has('turnGuessed');
       const moved = has('fen');
       Object.assign(state, patch, settingsIn ? { settings: { ...state.settings, ...patch.settings } } : null);
       if (board || moves) { asked.uci = undefined; asked.orientation = undefined; asked.others = null; }
@@ -761,7 +763,7 @@ export function createUI(root) {
       if (speakIn) drawSpeak();
       if (themeIn) drawTheme();
       if ('cameraChoice' in patch) { show(camBtn, !!state.cameraChoice); setText(camBtn.lastChild, state.cameraChoice?.name ?? ''); }
-      if (moves) drawTurn();
+      if (moves || guess) drawTurn();
       if (position && state.speak) say();
     },
     // The fast way to move the marks on the camera picture. See the notes at the top of this file.

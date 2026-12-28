@@ -34,7 +34,7 @@ export function createTracker(opts = {}) {
   const slope = new Float32Array(64);       // light change across each square, from tops()
   const bgP = new Float32Array(768), accP = new Float32Array(768), baseP = new Float32Array(768);      // the four corner patches on their own
   const dq = new Float32Array(64).fill(0.004), lg = new Float32Array(64).fill(1);
-  const tint = new Uint8Array(64), tintAge = new Uint8Array(64), orphanT = new Float64Array(64).fill(-1e9), mm = new Uint8Array(64), blind = new Uint8Array(64), gain = new Float32Array([1, 1, 1]);
+  const tint = new Uint8Array(64), tintAge = new Uint8Array(64), orphanT = new Float64Array(64).fill(-1e9), redT = new Float64Array(64).fill(-1e9), mm = new Uint8Array(64), blind = new Uint8Array(64), gain = new Float32Array([1, 1, 1]);
   const pos = new Int8Array(64), prevPos = new Int8Array(64), tmp = new Int8Array(64);
   const pairIdx = new Int16Array(4096);
   const Dc = new Float32Array(64 * 13), dcur = new Float32Array(64), bestD = new Float32Array(64), bestC = new Int8Array(64);
@@ -46,14 +46,14 @@ export function createTracker(opts = {}) {
 
   let chess, fen, orientation, phase, calibrated, moves, prevMoves, dirty, pending;
   let lastA, lastB, lastMove, stable, frames, tintSeen, confirmed, confidence, T1 = 10;
-  let pairKey, pairFrames, badFrames, occludedAt, occludedSent, unsureSent, badSince, tN, tA, tB, cN, searchedKey;
+  let pairKey, pairFrames, badFrames, occludedAt, occludedSent, unsureSent, badSince, tN, tA, tB, cN, rN = 0, soloKey = -1, soloFrames = 0, searchedKey;
   let calm = false, tintChanged = false, dbg = '', reason = null, turnGuessed = false, searchSince = -1, asked = false, lastRead = -1e9, badList = [], verifiedAt = -1;
 
   function clearRun() {
     moves = []; prevMoves = null; dirty = true; pending = null;
     lastA = lastB = -1; lastMove = null; stable = frames = 0; tintSeen = false; confirmed = true; confidence = 0;
     pairKey = -1; pairFrames = badFrames = 0; occludedAt = -1; occludedSent = unsureSent = false; badSince = -1; searchedKey = '';
-    reason = null; turnGuessed = false; searchSince = -1; asked = false; badList = []; tint.fill(0); tintAge.fill(0); orphanT.fill(-1e9); verifiedAt = -1; calm = false;
+    reason = null; turnGuessed = false; searchSince = -1; asked = false; badList = []; tint.fill(0); tintAge.fill(0); orphanT.fill(-1e9); redT.fill(-1e9); rN = 0; soloKey = -1; verifiedAt = -1; calm = false;
   }
   function reset(f, o) {
     clearRun(); calibrated = false; distrusted = null;
@@ -331,6 +331,12 @@ export function createTracker(opts = {}) {
     calibrated = haveLooks = true;
   }
 
+  // the background of square i, against the plain colour of its shade, is the red of a premove
+  function isRed(i, now) {
+    const k = i * 3, s = shade(i) * 3;
+    const dr = (abg[k] - now[s]) / gain[0], dg = (abg[k + 1] - now[s + 1]) / gain[1], db = (abg[k + 2] - now[s + 2]) / gain[2], m = (dr + dg + db) / 3;
+    return !burnt(k) && dr - m > 0.12 * lightY && dg - m < -0.2 * (dr - m);
+  }
   // Known looks, new camera placement: take the square colours from the picture in front of us
   function rebaseFromPicture(only) {
     tops(abg); patches(acc, 3, bg4, accP);
@@ -340,7 +346,7 @@ export function createTracker(opts = {}) {
     for (let i = 0; i < 64; i++) {
       const s = shade(i) * 3, k = i * 3;
       // only: the squares known to carry a highlight. Without it every square with a colour shift counts, glare spots too.
-      const odd = only ? only.includes(i) : !burnt(k) && shift(abg[k] / gain[0], abg[k + 1] / gain[1], abg[k + 2] / gain[2], now[s] / gain[0], now[s + 1] / gain[1], now[s + 2] / gain[2]) > lim;
+      const odd = only ? only.includes(i) || isRed(i, now) : !burnt(k) && shift(abg[k] / gain[0], abg[k + 1] / gain[1], abg[k + 2] / gain[2], now[s] / gain[0], now[s + 1] / gain[1], now[s + 2] / gain[2]) > lim;
       for (let c = 0; c < 3; c++) {
         const off = odd ? now[s + c] - abg[k + c] : 0;
         abase[k + c] = (abg[k + c] + off) / gain[c]; base[k + c] = (bg4[k + c] + off) / gain[c];
@@ -373,22 +379,26 @@ export function createTracker(opts = {}) {
   function flags() {
     exposure(bg, base);
     const lim = TINT * lightY, big = 0.2 * lightY, g0 = 1 / gain[0], g1 = 1 / gain[1], g2 = 1 / gain[2];
-    tN = cN = 0; tA = tB = -1; tintChanged = false;
+    tN = cN = rN = 0; tA = tB = -1; tintChanged = false;
+    // the red of a premove (or of a square marked by hand) is not the highlight of a played move
+    const redLim = 0.12 * lightY, tintIsRed = (tvKnown[0] && tv[0] > 0 && tv[1] < -0.2 * tv[0]) || (tvKnown[1] && tv[3] > 0 && tv[4] < -0.2 * tv[3]);
     for (let i = 0, k = 0; i < 64; i++, k += 3) {
       const s = shade(i), was = tint[i], v = s * 3, known = tvKnown[s];
       const v0 = tv[v], v1 = tv[v + 1], v2 = tv[v + 2], vv = v0 * v0 + v1 * v1 + v2 * v2 || 1, va = Math.abs(v0) + Math.abs(v1) + Math.abs(v2);
       const need = known ? (was ? 0.35 : 0.6) : (was ? 0.8 : 1) * lim;
-      let hits = 0;
+      let hits = 0, reds = 0;
       for (let q = 0, j = i * 12; q < 4; q++, j += 3) {
         const dr = bgP[j] * g0 - baseP[j], dg = bgP[j + 1] * g1 - baseP[j + 1], db = bgP[j + 2] * g2 - baseP[j + 2];
         const m = (dr + dg + db) / 3, cr = dr - m, cg = dg - m, cb = db - m;
+        if (cr > redLim && cg < -0.2 * cr && !tintIsRed) { reds++; continue; }
         if (known) {
           const p = (cr * v0 + cg * v1 + cb * v2) / vv;
           if (p > need && Math.abs(cr - p * v0) + Math.abs(cg - p * v1) + Math.abs(cb - p * v2) < 0.6 * va * (p > 1 ? p : 1)) hits++;
         } else if (Math.abs(cr) + Math.abs(cg) + Math.abs(cb) > need) hits++;
       }
       const on = hits >= 2;
-      if (on !== !!was) tintChanged = true;
+      if (reds >= 2) { if (was !== 2) tintChanged = true; tint[i] = 2; redT[i] = lastT; rN++; continue; }
+      if (on !== (was === 1)) tintChanged = true;
       if (on) { tint[i] = 1; tN++; if (tA < 0) tA = i; else tB = i; }
       else {
         tint[i] = 0;
@@ -435,6 +445,7 @@ export function createTracker(opts = {}) {
   }
   // Does square i show the given content well enough
   function okSq(i, code) {
+    if (tint[i] === 2) return true;
     const d = D(i, code);
     if (d <= T1 || blind[i]) return true;
     classify(i);
@@ -473,7 +484,7 @@ export function createTracker(opts = {}) {
   // remember what the highlight does to a light and to a dark square
   function learnTint() {
     for (const i of [lastA, lastB]) {
-      if (i < 0 || !tint[i]) continue;
+      if (i < 0 || tint[i] !== 1) continue;
       const k = i * 3, s = shade(i), v = s * 3;
       const dr = abg[k] / gain[0] - abase[k], dg = abg[k + 1] / gain[1] - abase[k + 1], db = abg[k + 2] / gain[2] - abase[k + 2], m = (dr + dg + db) / 3;
       if (chroma1(dr, dg, db) < TINT * lightY) continue;
@@ -489,7 +500,7 @@ export function createTracker(opts = {}) {
     let best = null, bs = Infinity, second = Infinity;
     for (const m of list) {
       let v = 0;
-      for (let j = 0; j < m.set.length; j += 2) { const s = m.set[j]; v += D(s, m.set[j + 1]) - D(s, from[s]); }
+      for (let j = 0; j < m.set.length; j += 2) { const s = m.set[j]; if (tint[s] !== 2) v += D(s, m.set[j + 1]) - D(s, from[s]); }
       if (v < bs) { second = bs; bs = v; best = m; } else if (v < second) second = v;
     }
     if (!best || bs >= 0) return null;
@@ -670,7 +681,7 @@ export function createTracker(opts = {}) {
       const s = shade(i) * 3;
       hotV[i] = burnt(k) ? 0 : shift(abg[k] / gain[0], abg[k + 1] / gain[1], abg[k + 2] / gain[2], now[s] / gain[0], now[s + 1] / gain[1], now[s + 2] / gain[2]);
       tint[i] = hotV[i] > TINT * lightY ? 1 : 0;
-      if (tint[i]) hot.push(i);
+      if (tint[i] && !isRed(i, now)) hot.push(i);          // a premove says nothing about the last move
     }
     lg.fill(1);
     for (let i = 0; i < 64; i++) blind[i] = Math.min(abg[i * 3], abg[i * 3 + 1], abg[i * 3 + 2]) > 242 ? 1 : 0;
@@ -987,6 +998,9 @@ export function createTracker(opts = {}) {
     return [{ type: 'correction', fen: e1.fen, uci: e1.uci, t }, e2];
   }
 
+  // the two highlighted squares were premove squares a moment ago, and it is still the bot's turn (the user sits at the bottom)
+  const firedPremove = (t) => t - redT[tA] < 900 && t - redT[tB] < 900 && fen.split(' ')[1] !== orientation[0];
+
   const NONE = Object.freeze([]);
   function push(d, t) {
     lastT = t;
@@ -1036,11 +1050,11 @@ export function createTracker(opts = {}) {
     if (occludedAt >= 0) { occludedAt = -1; occludedSent = false; if (phase === 'lost') phase = 'tracking'; }
 
     // the highlight of our last move is still showing (a clicked piece may add a third highlighted square)
-    const held = lastA >= 0 && tint[lastA] === 1 && tint[lastB] === 1 && tN <= 3;
-    const samePair = tN === 2 && held;
+    const held = lastA >= 0 && tint[lastA] > 0 && tint[lastB] > 0 && tN <= 3 && (tint[lastA] === 1 || tint[lastB] === 1);
+    const samePair = tN === 2 && held && tint[lastA] === 1 && tint[lastB] === 1;
     // highlighted squares that our last move does not explain, remembered for a short while
     if (tN <= 4) for (let i = 0; i < 64; i++) {
-      if (!tint[i]) { tintAge[i] = 0; continue; }
+      if (tint[i] !== 1) { tintAge[i] = 0; continue; }
       if (tintAge[i] < 250) tintAge[i]++;
       if (tintAge[i] >= 2 && i !== lastA && i !== lastB) orphanT[i] = t;
     }
@@ -1062,7 +1076,10 @@ export function createTracker(opts = {}) {
         }
       }
       let idx = pairIdx[key];
-      if (idx < 0 && turnGuessed && pairFrames >= 2 && flipTurn(key)) idx = pairIdx[key];
+      // the squares of a premove light up while we still wait for the bot: its move came first and was not seen, so
+      // look at the pieces before deciding
+      if (firedPremove(t)) idx = -1;
+      else if (idx < 0 && turnGuessed && pairFrames >= 2 && flipTurn(key)) idx = pairIdx[key];
       if (idx >= 0) {
         // sharing a square with the old highlight may be a half drawn screen, so look twice
         const shares = tA === lastA || tA === lastB || tB === lastA || tB === lastB;
@@ -1070,6 +1087,15 @@ export function createTracker(opts = {}) {
         return NONE;
       }
     }
+    // the bot moved onto or away from a premove square: only the other square of its move shows the highlight
+    if (rN && tN === 1 && !held && tA !== lastA && tA !== lastB) {
+      if (tA === soloKey) soloFrames++; else { soloKey = tA; soloFrames = 1; }
+      if (soloFrames >= 2 && soloFrames < 12) {
+        look(); T1 = Math.max(T1, 0.012 * lightY * gain[1]);
+        const fits = moves.filter((x) => (!x.promotion || x.promotion === 'q') && ((x.from === tA && tint[x.to] === 2) || (x.to === tA && tint[x.from] === 2)) && D(tA, x.set[x.set.findIndex((q, j) => j % 2 === 0 && q === tA) + 1]) < D(tA, pos[tA]));
+        if (fits.length === 1) { soloKey = -1; tintSeen = true; turnGuessed = false; return [apply(fits[0], t, true, 0.85)]; }
+      }
+    } else soloKey = -1;
     if (stable < SETTLE || (calm && stable > SETTLE + 1 && (frames & 3))) return NONE;
 
     // the picture is quiet, verify
@@ -1108,6 +1134,8 @@ export function createTracker(opts = {}) {
         const m = tN === 2 ? null : namePromo(moves, bestOf(moves, pos));       // no highlight to go by, contents only
         if (m) return [apply(m, t, false, m.margin > T1 ? 0.9 : 0.6)];
         const two = twoPly();
+        const alone = !two && tN === 2 && firedPremove(t) && pairIdx[tA * 64 + tB] >= 0 ? moves[pairIdx[tA * 64 + tB]] : null;
+        if (alone && alone.set.every((q, j) => j % 2 || okSq(q, alone.set[j + 1]))) return [apply(alone, t, false, 0.8)];
         if (two) { const e = apply(two[0], t, false, 0.8); refresh(); const x = moves.find((y) => y.uci === two[1].uci); return [e, apply(x, t, false, 0.8)]; }
       } else if (tN === 1 && tA !== lastA && tA !== lastB) {
         // only one square of a new highlight shows, the other is lost in glare: take the one move that touches

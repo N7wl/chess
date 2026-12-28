@@ -1,7 +1,7 @@
 // Offline worker. Everything is cache-first. scripts/deploy.mjs stamps the two versions below from
 // the file contents, so a new release gets new caches and the old ones are deleted.
 // By hand: bump SHELL_VERSION on every release, and ASSET_VERSION only when the engine or model files change.
-const SHELL_VERSION = '81efd1aa7022';
+const SHELL_VERSION = '1343489e442f';
 const ASSET_VERSION = '406385a86f67';
 
 // The github.io origin is shared with other sites, so only touch our own caches.
