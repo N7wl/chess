@@ -59,6 +59,15 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 }
 .ch-over { position: absolute; inset: 0; z-index: 1; display: block; width: 100%; height: 100%; }
 
+/* who is winning, a thin bar at the left edge. It ends before the round corners of a phone. */
+.ch-win {
+  position: absolute; z-index: 1; left: calc(var(--left) + 4px); top: calc(var(--top) + 56px); bottom: calc(var(--bottom) + 80px); width: 4px;
+  border-radius: 2px; overflow: hidden; pointer-events: none; background: rgba(8, 12, 22, .72); box-shadow: 0 0 0 .5px rgba(255, 255, 255, .22);
+}
+.ch-win i { display: block; height: 100%; background: rgba(236, 240, 247, .82); transform: scaleY(.5); transform-origin: bottom; transition: transform .45s ease-out !important; }
+.stale .ch-win { opacity: .5; }
+@media (prefers-reduced-motion: reduce) { .ch-win i { transition: none !important; } }
+
 /* the see-through parts on the picture */
 .ch-chip, .ch-strip, .ch-note { border: 1px solid var(--glass-line); background: var(--glass); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); }
 

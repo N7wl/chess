@@ -24,6 +24,8 @@ const DEFAULTS = {
   entryMs: 400, // limit for one think-ahead search
   deepMs: 800,
   refineMs: 1500,
+  scoreDepth: 12, // one look at the position after the user's move, when that move had no score yet
+  scoreMs: 300,
   multipv: 4,
   shown: 3,
   minHumanP: 0.03,
@@ -46,7 +48,7 @@ const DEFAULTS = {
   maxEntries: 4000,
 };
 const HELPERS = { book: bookLookup, mini: miniSearch, likely: rankMoves, quickSafe };
-const PRIO = { now: 100, refine: 80, lines: 70, table: 60, extra: 41, second: 40, deep: 30, ahead: 10 };
+const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, extra: 41, second: 40, deep: 30, ahead: 10 };
 /** Ids the brain knows by itself. Any other id is a net from netEngines or a UCI engine from proposers. */
 export const MODES = ['stockfish', 'balanced', 'agree', 'instant'];
 const INSTANT = 'instant';
@@ -189,7 +191,7 @@ const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c
 export function createBrain({ sfPool, netEngines, proposers, now = () => performance.now(), options, helpers } = {}) {
   const opt = { ...DEFAULTS, ...options };
   const help = { ...HELPERS, ...helpers };
-  const listeners = { suggestion: new Set(), stats: new Set() };
+  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set() };
   const table = new Map(); // key -> entry
   const noMoves = new Set(); // keys where the game is over
   const tasks = new Set();
@@ -455,7 +457,6 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     if (old && old.asked >= entry.asked) return old;
     entry.san = old?.san ?? new Map();
     entry.moves = old?.moves;
-    entry.best = score([...entry.lines].sort((a, b) => scoreOf(b) - scoreOf(a))[0]);
     pick(entry);
     if (!entry.moves.length) return null;
     table.delete(entry.key);
@@ -471,6 +472,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     const pol = policyOf(id, entry.key);
     sanFor(entry.fen, entry.lines.map((l) => l.uci), entry.san);
     const top = [...entry.lines].sort((a, b) => scoreOf(b) - scoreOf(a))[0];
+    entry.best = score(top);
     entry.moves = chooseMoves({
       lines: entry.lines, policy: pol, level: settings.level, sanOf: entry.san, shown: opt.shown,
       minP: opt.minHumanP, keepUci: entry.moves?.[0]?.uci, mode: how, margin: opt.balancedMargin, agree: agreeOpt(),
@@ -520,6 +522,33 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
   function publish(entry, stage) {
     pick(entry);
     if (entry.moves.length) emit('suggestion', suggestion(entry.moves, stage, cur.t0));
+    emit('score', { fen: cur.fen, ...entry.best });
+  }
+
+  // ---- the Stockfish score of the position on the board, always from the user's side
+
+  function tell(pos, s) {
+    pos.score = s;
+    emit('score', { fen: pos.fen, ...s });
+  }
+
+  /** What Stockfish said about a position where the user was to move. null while it only had a glance at it. */
+  function known(fen, uci) {
+    const e = table.get(posKey(fen));
+    if (!e || e.asked < opt.fastDepth || !e.best) return null;
+    const l = uci && e.lines.find((x) => x.uci === uci);
+    return { best: e.best, played: l && (l.cp != null || l.mate != null) ? score(l) : null };
+  }
+
+  /** The bot is to move and the user's move was not among the scored ones. One short search, behind the first think-ahead pass. */
+  async function scorePosition(pos, live) {
+    if (pos.score || !live()) return;
+    const task = createTask(pos.key);
+    const r = await task.search(pos.fen, { multipv: 1, depth: opt.scoreDepth, movetime: opt.scoreMs, priority: PRIO.score });
+    task.end();
+    const l = r?.lines?.[0];
+    if (!live() || !l || (l.cp == null && l.mate == null)) return;
+    tell(pos, l.mate != null ? { mate: -l.mate } : { cp: -l.cp });      // the search speaks for the bot
   }
 
   /** A first answer from the book and the tiny engine, a few ms, no worker needed. */
@@ -582,7 +611,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
   const isDone = (m, depth) => over(m) || (table.get(m.key)?.asked ?? 0) >= depth;
 
   /** Answer the bot moves in fen. Stops as soon as `live` says so. passes: [{ depth, priority, movetime, limit }] */
-  async function thinkAhead(fen, live, passes, { report = false, human = Infinity } = {}) {
+  async function thinkAhead(fen, live, passes, { report = false, human = Infinity, afterFirst = null } = {}) {
     const t0 = now();
     const list = [...movesOf(fen)];
     const id = guide(); // orders the bot's moves
@@ -632,6 +661,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       };
       await Promise.all(Array.from({ length: Math.max(1, sfPool.size || 1) }, worker));
       if (!live()) return;
+      if (depth === passes[0].depth) afterFirst?.();
     }
   }
 
@@ -659,14 +689,18 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
     for (const [, e] of collection(proposers)) {
       try { e.drop?.((fen) => useful.has(posKey(fen))); } catch { /* an engine that is going away */ }
     }
-    if (new Chess(pos.fen).isGameOver()) return;
+    const game = new Chess(pos.fen);
+    if (game.isGameOver()) {
+      tell(pos, game.isCheckmate() ? { mate: pos.myTurn ? -1 : 1 } : { cp: 0 });
+      return;
+    }
 
     if (!pos.myTurn) {
       return thinkAhead(pos.fen, live, [
         { depth: opt.quickDepth, priority: PRIO.table, movetime: opt.entryMs },
         { depth: opt.tableDepth, priority: PRIO.second, movetime: opt.entryMs },
         { depth: opt.deepDepth, priority: PRIO.deep, movetime: opt.deepMs },
-      ], { report: true });
+      ], { report: true, afterFirst: () => scorePosition(pos, live) });
     }
 
     const ch = chooser();
@@ -745,14 +779,15 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       if (cur) { cur = { ...cur, t0: now(), announce: true }; start(cur); }
     },
 
-    setPosition(fen, { myColor } = {}) {
+    /** from is { fen, uci }, the position before and the one move that led here, when both are known. */
+    setPosition(fen, { myColor, from } = {}) {
       if (disposed) return null;
       const t0 = now();
       const key = posKey(fen);
       const myTurn = key.split(' ')[1] === colour(myColor);
       const same = cur && cur.key === key && cur.myTurn === myTurn;
       if (!same) {
-        cur = { fen, key, myTurn, t0 };
+        cur = { fen, key, myTurn, t0, score: from && !myTurn ? known(from.fen, from.uci)?.played ?? null : null };
         refreshStats = null;
         if (!myTurn) coverage = undefined;
         start(cur);
@@ -764,6 +799,11 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       if (!entry) return null;
       return suggestion(entry.moves, entry.direct && entry.asked < opt.fastDepth ? 'fast' : 'table', t0);
     },
+
+    known,
+
+    /** The score of the position on the board from the user's side, { cp } or { mate }, or null. Also sent as the 'score' event. */
+    score: () => (cur ? cur.score ?? (cur.myTurn ? table.get(cur.key)?.best : null) ?? null : null),
 
     on(type, cb) {
       listeners[type].add(cb);
@@ -810,6 +850,7 @@ export function createBrain({ sfPool, netEngines, proposers, now = () => perform
       table.clear();
       listeners.suggestion.clear();
       listeners.stats.clear();
+      listeners.score.clear();
     },
   };
 }

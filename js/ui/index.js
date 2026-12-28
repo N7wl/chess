@@ -4,7 +4,7 @@
 // Events and payloads:
 //   pickEngine id | setLevel 0..1 | selectMove uci or null | tapSquare 'e4'
 //   setPiece { square, piece } (piece like 'wP' or 'bK', the tracker format, or null for empty)
-//   setTurn 'w' or 'b' | toggleSpeak true or false | setTheme 'dark' or 'light'
+//   setTurn 'w' or 'b' | toggleSpeak true or false | toggleWinBar true or false | setTheme 'dark' or 'light'
 //   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow, switchCamera have no payload
 // engines is the picker list: [{ id, name, hasLevels, note, license, source, state, loadText }]
 //   state 'loading' or 'failed' is shown on the row, note is the one line under the name
@@ -13,6 +13,8 @@
 //   reading true while one look at the board is being read, readProblem 'unknown-look', 'no-board' or another code
 //   theme 'dark' (default) or 'light'
 //   cameraChoice { name } when the phone has more than one back camera: settings then offers "Switch camera"
+//   score { cp } or { mate } from the side at the bottom, for the thin bar at the left edge. winBar false hides the bar
+//   flash { fen, square } a short red flash on the board in the picture, the move to that square was bad. null ends it
 //   suggestion.moves[i].explain  one or two sentences about the move, may arrive after the move itself
 // The camera picture and the marks on it:
 //   preview  the video element (or a canvas). It fills the screen, cut like object-fit cover.
@@ -23,7 +25,7 @@
 //   (more moves, drawn as thin white arrows) hold until the next ui.set that changes the position or the moves.
 import {
   formatScore, formatDelay, parseUci, squareToScreen, screenToSquare, fenToScreen, fenKey,
-  currentMoves, arrowPoints, levelText, timingRows, isBlack,
+  currentMoves, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
 } from './format.js';
 import { drawPiece } from './pieces.js';
 import { view, waitingText, loadingView, engineAbout, licenceGroups, licenceLine, myTurn } from './views.js';
@@ -43,7 +45,7 @@ const PAGE = { dark: '#080c16', light: '#ffffff' };
 const FACE = 'Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 const NAMES = { K: 'king', Q: 'queen', R: 'rook', B: 'bishop', N: 'knight', P: 'pawn' };
 // The marks on the camera picture. The picture is the same in both themes, so these are too.
-const MARK = { accent: [91, 157, 255], white: [255, 255, 255], edge: 'rgba(6, 10, 18, .55)' };
+const MARK = { accent: [91, 157, 255], white: [255, 255, 255], red: [255, 92, 92], edge: 'rgba(6, 10, 18, .55)' };
 const rgba = (c, a) => `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${a})`;
 
 // Two colours mixed, both as #rrggbb. part is how much of the second one.
@@ -70,7 +72,7 @@ export function createUI(root) {
     phase: 'idle', fen: null, orientation: 'white', turn: null, suggestion: null, selectedUci: null,
     lineTree: null, engines: [], settings: { engineId: null, level: 1 }, timings: null, cameraStatus: '', message: '',
     boardFound: false, squares: null, preview: null, corners: null, loading: null, offlineReady: false, gameOver: null, speak: false,
-    reading: false, readProblem: null, theme: 'dark', turnGuessed: false,
+    reading: false, readProblem: null, theme: 'dark', turnGuessed: false, score: null, winBar: true, flash: null,
   };
   let sheet = null, fixSquare = null, dragging = false, now = view(state), spoken = '', treeOpen = false;
   const speaker = createSpeaker();
@@ -102,7 +104,11 @@ export function createUI(root) {
   const over = el('canvas', 'ch-over');
   over.setAttribute('role', 'img');
   over.setAttribute('aria-label', 'Camera picture with the move marked on the board');
-  stage.append(over);
+  // Who is winning, a thin bar at the left edge under the marks. The light part is the side at the bottom.
+  const win = el('div', 'ch-win'), winFill = el('i');
+  win.setAttribute('aria-hidden', 'true');
+  win.append(winFill);
+  stage.append(win, over);
 
   // The small drawn board. It lives in the sheet with the moves, as a check of what was read.
   const boardBox = el('div', 'ch-board');
@@ -202,6 +208,11 @@ export function createUI(root) {
     ui.set({ speak: on });         // inside the tap, iPhone unlocks speech only here
     emit('toggleSpeak', on);
   });
+  const winBtn = lever('Winning bar', 'ch-tool', () => {
+    const on = !state.winBar;
+    ui.set({ winBar: on });
+    emit('toggleWinBar', on);
+  });
   const themeBtn = lever('Light screen', 'ch-tool', () => {
     const theme = state.theme === 'light' ? 'dark' : 'light';
     ui.set({ theme });
@@ -212,7 +223,7 @@ export function createUI(root) {
   // only on a phone with more than one back camera. The second line says which one is in use.
   const camBtn = tool('Switch camera', '', () => emit('switchCamera'));
   camBtn.hidden = true;
-  settings.append(speakBtn, themeBtn,
+  settings.append(speakBtn, winBtn, themeBtn,
     tool('Flip board', 'Put the other colour at the bottom', () => emit('flip')),
     tool('Recalibrate', 'Find and learn the board again', () => emit('recalibrate')),
     tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), camBtn, cam, licences);
@@ -381,6 +392,35 @@ export function createUI(root) {
     octx.fillStyle = rgba(c, thin ? 0.8 : 1); octx.fill();
   }
 
+  // The bad move: a soft red line around the board and a tint on the square he moved to. It is drawn with the marks,
+  // so it stays on the board while the hand moves. When the bot has answered already only the line is left.
+  const calm = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
+  let flashAt = 0, flashRun = 0;
+  function markFlash(orientation) {
+    const a = flashAlpha(performance.now() - flashAt, calm.matches);
+    if (!a || now.stale) return;
+    if (fenKey(state.flash.fen) === fenKey(state.fen)) {
+      const s = squareToScreen(state.flash.square, orientation);
+      trace(squareQuad(H, s.sx, s.sy, sq), 4);
+      octx.fillStyle = rgba(MARK.red, 0.42 * a); octx.fill();
+    }
+    trace(quad, 4);
+    octx.lineWidth = 10 * unit; octx.strokeStyle = rgba(MARK.red, 0.28 * a); octx.stroke();
+    octx.lineWidth = 3 * unit; octx.strokeStyle = rgba(MARK.red, 0.85 * a); octx.stroke();
+  }
+  function runFlash() {
+    const run = ++flashRun;
+    flashAt = performance.now();
+    const tick = () => {
+      if (run !== flashRun) return;
+      const done = !state.flash || performance.now() - flashAt >= FLASH_MS;
+      if (done) state.flash = null;
+      if (done || !calm.matches) drawOverlay();
+      if (!done) requestAnimationFrame(tick);
+    };
+    if (state.flash) requestAnimationFrame(tick);
+  }
+
   // The move to mark and whether it is the best one. Nothing while the answer is from an older look.
   function markedMove() {
     if (now.full || now.stale || !state.fen) return null;
@@ -414,6 +454,7 @@ export function createUI(root) {
       if (state.boardFound || state.phase === 'found') { trace(quad, 4); outline('#fff'); }
       return;
     }
+    if (state.flash) markFlash(orientation);
     if (state.phase === 'unsure') for (const name of state.squares || []) markSquare(name, orientation, MARK.white, 0);
     if (fixSquare) markSquare(fixSquare, orientation, MARK.white, 0.3);
     if (asked.others) for (const uci of asked.others) markMove(uci, orientation, MARK.white, true);
@@ -700,7 +741,7 @@ export function createUI(root) {
 
   function drawPreview() {
     const v = state.preview;
-    for (const n of [...stage.children]) if (n !== over && n !== boardBox && n !== v) n.remove();
+    for (const n of [...stage.children]) if (n !== over && n !== win && n !== boardBox && n !== v) n.remove();
     if (v && v.parentNode !== stage) stage.prepend(v);
   }
 
@@ -717,6 +758,14 @@ export function createUI(root) {
     speaker.setEnabled(!!state.speak);
     show(speakBtn, speaker.supported);
     setLever(speakBtn, !!state.speak);
+  }
+
+  let share = -1;
+  function drawWin() {
+    const p = winShare(state.score);
+    show(win, state.winBar && p != null && !!state.fen && !now.full);
+    if (p != null && p !== share) { share = p; winFill.style.transform = `scaleY(${p.toFixed(3)})`; }
+    setLever(winBtn, state.winBar);
   }
 
   // The page colour belongs to the theme too, so the browser bars match the screen.
@@ -747,19 +796,23 @@ export function createUI(root) {
       const speakIn = has('speak');
       const themeIn = has('theme');
       const guess = has('turnGuessed');
+      const winIn = has('score', 'winBar');
+      const flashIn = has('flash');
       const moved = has('fen');
       Object.assign(state, patch, settingsIn ? { settings: { ...state.settings, ...patch.settings } } : null);
       if (board || moves) { asked.uci = undefined; asked.orientation = undefined; asked.others = null; }
       if (moved && sheet === 'picker') openSheet(null);
       if (preview) drawPreview();
       if (status) drawStatus();       // first, the marks and the strip follow what it says
-      if (marks) drawOverlay();       // the mark on the board goes before the words
+      if (flashIn) runFlash();
+      if (marks || flashIn) drawOverlay();       // the mark on the board goes before the words
       if (board) drawBoard();
       if (line) drawTree();           // before the moves, it knows whether the next moves are still open
       if (moves) drawMoves();
       if (eng) drawEngines();
       if (time) drawTimings();
       if (loading) drawLoading();
+      if (winIn || status) drawWin();
       if (speakIn) drawSpeak();
       if (themeIn) drawTheme();
       if ('cameraChoice' in patch) { show(camBtn, !!state.cameraChoice); setText(camBtn.lastChild, state.cameraChoice?.name ?? ''); }
@@ -784,7 +837,7 @@ export function createUI(root) {
   };
 
   openSheet(null);
-  drawStatus(); drawTree(); drawMoves(); drawEngines(); drawTimings(); drawLoading(); drawSpeak(); drawTheme(); drawTurn();
+  drawStatus(); drawTree(); drawMoves(); drawEngines(); drawTimings(); drawLoading(); drawSpeak(); drawWin(); drawTheme(); drawTurn();
   if (window.ResizeObserver) {
     new ResizeObserver(sizeOverlay).observe(stage);
     new ResizeObserver(resize).observe(boardBox);

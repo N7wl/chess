@@ -103,7 +103,7 @@ if (hook) {
     ...(realUi.setOverlay && { setOverlay(o) { realUi.setOverlay(o); if (o && 'corners' in o) noteOverlay(o.corners); } }),
     set(patch) {
       realUi.set(patch);
-      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation']) if (k in patch) hook.screen[k] = patch[k];
+      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar']) if (k in patch) hook.screen[k] = patch[k];
       if ('corners' in patch && !realUi.setOverlay) noteOverlay(patch.corners);
       if ('preview' in patch) hook.screen.preview = !!patch.preview;
       for (const k of ['phase', 'reading', 'readProblem', 'boardFound', 'turnGuessed']) if (k in patch) { keep(hook.states, { at: now(), frame: hook.frame, [k]: patch[k] }); }
@@ -516,6 +516,7 @@ ui.on('findBoard', fresh);
 ui.on('readNow', fresh);
 ui.on('retryLoad', () => location.reload());
 ui.on('toggleSpeak', (on) => store.set('speak', !!on));
+ui.on('toggleWinBar', (on) => store.set('winBar', !!on));
 ui.on('setTheme', (theme) => store.set('theme', theme === 'light' ? 'light' : 'dark'));
 ui.on('pickEngine', pickEngine);
 ui.on('setLevel', (level) => {
@@ -524,7 +525,7 @@ ui.on('setLevel', (level) => {
 });
 ui.on('recalibrate', fresh);
 ui.on('switchCamera', switchCamera);
-ui.set({ cameraStatus: 'off', speak: store.get('speak'), theme: store.get('theme') });
+ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme') });
 drawPicker();
 if (hook) {
   hook.controller = controller;

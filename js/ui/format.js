@@ -93,3 +93,22 @@ const STEPS = [['camera', 'Camera'], ['grab', 'Take picture'], ['diff', 'Compare
 export function timingRows(t) {
   return t ? STEPS.filter(([k]) => Number.isFinite(t[k])).map(([k, n]) => [n, formatMs(t[k])]) : [];
 }
+
+// How much of the winning bar belongs to the side at the bottom, 0 to 1. score is { cp } or { mate } from that side.
+// A pawn is worth a lot near an even game and little when it is won anyway. The ends never fill completely.
+export function winShare(score) {
+  if (!score) return null;
+  if (Number.isFinite(score.mate)) return score.mate > 0 ? 0.97 : 0.03;
+  if (!Number.isFinite(score.cp)) return null;
+  return Math.max(0.03, Math.min(0.97, 1 / (1 + Math.exp(-0.0037 * score.cp))));
+}
+
+// The strength of the red flash after ms, 0 to 1. It comes fast, stays a moment and goes softly. still is for people
+// who asked for less motion: the same mark at one strength for the same time.
+export const FLASH_MS = 750;
+export function flashAlpha(ms, still = false) {
+  if (!(ms >= 0) || ms >= FLASH_MS) return 0;
+  if (still) return 0.8;
+  if (ms < 90) return (ms + 16) / 106;
+  return ms < 330 ? 1 : 1 - (ms - 330) / (FLASH_MS - 330);
+}

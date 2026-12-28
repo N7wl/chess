@@ -18,10 +18,12 @@
 //
 // What the screen gets besides the position: boardFound, corners (camera pixels, on every frame they change, through
 // ui.setOverlay when the screen has it), reading, readProblem ('unknown-look', 'no-board', 'unclear'), squares
-// (doubtful squares), turnGuessed, and suggestion.moves[i].reason and .explain.
+// (doubtful squares), turnGuessed, score (the Stockfish score from the user's side), flash { fen, square } when the
+// user's own move was bad, and suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
 import { createFollower } from './vision/follow.js';
 import { createGameLine } from './core/game-line.js';
+import { isMistake } from './core/mistake.js';
 
 const CALIBRATION_KEY = 'chess-helper.looks';
 const POSITION_EVENTS = new Set(['start', 'read', 'move', 'correction', 'takeback']);
@@ -36,7 +38,7 @@ export function createController({
   sourceSize = null, storage = null, store = null, meter = null, watch = null,
   onStartCamera = null, onSpeedTest = null, onFound = null, onGone = null, onPosition = null, onLook = null, probe = null,
   settings = { engineId: 'maia', level: 1 }, findEveryMs = 120, findSide = 320, historySize = 200,
-  maxMoveDelayMs = 5000, readPatienceMs = 2500, askPatienceMs = 1500,
+  maxMoveDelayMs = 5000, flashWithinMs = 2000, readPatienceMs = 2500, askPatienceMs = 1500,
   steadyAfter = 15, steadyEvery = 4, deadBand = 0.5, boardSize = 128,
   follower = null, share = 0.6, recheckEvery = 45, lead = 0.5,
 }) {
@@ -49,6 +51,10 @@ export function createController({
   let running = false, disposed = false;
   const history = [], looks = [];
   const line = createGameLine();
+  // ---- the score of the position, and the check of the user's own move ----
+  let score = null, scoreNow = false;      // scoreNow: the score is of the shown position, not still the one before
+  let check = null;                        // { g, t, best, square } while the user's last move waits for its verdict
+  let flashed = false;
 
   // ---- what the camera sees ----
   let inView = false;             // the watcher follows a board
@@ -288,17 +294,26 @@ export function createController({
   }
 
   // Fast path. Looks the answer up and draws it. Returns the two times it took.
-  function showPosition(newFen, newOrientation) {
+  // played is { fresh, from, mine } for a camera event: a fresh reading, the one move that led here, and
+  // whether that was the user's own move.
+  function showPosition(newFen, newOrientation, played = null) {
     const prev = newFen === fen ? suggestion : null;   // the same position again: what is shown stays valid
+    const side = orientation, had = fen;
+    const best = played?.mine ? brain.known?.(played.from.fen)?.best ?? null : null;
     fen = newFen;
     orientation = newOrientation ?? orientation ?? 'white';
     selectedUci = null;
     generation++;
     const t0 = now();
-    suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w' }) ?? (prev?.fen === fen ? prev : null), prev);
+    suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w', from: played?.from }) ?? (prev?.fen === fen ? prev : null), prev);
+    const s = brain.score?.() ?? null;
+    scoreNow = !!s;
+    // until the new score is in the bar keeps the old one, but not across a fresh reading or a change of sides
+    score = s ?? (had && side === orientation && !played?.fresh ? score : null);
+    check = best ? { g: generation, t: t0, best, square: played.from.uci.slice(2, 4) } : null;
     const t1 = now();
     ui.set(status({
-      fen, orientation, turn: fen.split(' ')[1],
+      fen, orientation, turn: fen.split(' ')[1], score, ...(flashed && !played?.from && { flash: null }),
       suggestion, selectedUci: null, lineTree: null, message: '',
     }));
     const t2 = now();
@@ -306,6 +321,16 @@ export function createController({
     queueWords();
     if (onPosition) { const g = generation; later(() => { if (g === generation) onPosition(fen, orientation); }); }
     return { lookup: t1 - t0, draw: t2 - t1 };
+  }
+
+  // The user's move gets its verdict when the score is in and the still picture has confirmed the move (the tracker
+  // decides a move while the piece still slides, and may correct it). A newer position drops the question.
+  function judge(state) {
+    if (check.g !== generation || now() - check.t > flashWithinMs) { check = null; return; }
+    if (!scoreNow || state.phase !== 'tracking' || state.confidence !== 1 || squares?.length) return;
+    const { best, square } = check;
+    check = null;
+    if (isMistake(best, score)) { flashed = true; ui.set({ flash: { fen, square } }); }
   }
 
   function saveLooks() {
@@ -360,7 +385,7 @@ export function createController({
         takeReading({ ...r, ...e, source: 'second-reader', kept: e?.kept ?? false });
         if (look) look.fen = st.fen ?? r.fen;
         if (ev.length) later(() => { for (const x of ev) line.feed(x); });
-        showPosition(st.fen ?? r.fen, r.orientation);
+        showPosition(st.fen ?? r.fen, r.orientation, { fresh: !e?.kept });
       } else if (r.retract && fen) {
         // sure of different positions: the move comes off the screen and the board is read again until they agree
         tracker.lookAgain?.(); tracker.distrust?.(fen);
@@ -398,6 +423,14 @@ export function createController({
     tracker.lookAgain?.();
     if (inView) boardLeft();
     nextSearchAt = -Infinity;
+  }
+
+  // What a camera event means for the score. Only one single move on from a certain position can be judged.
+  function step(e, read, count, sure) {
+    if (read || e.type === 'start') return { fresh: !read?.kept };
+    if (e.type !== 'move' || count !== 1 || !fen || !e.uci) return null;
+    const me = orientation === 'black' ? 'b' : 'w';
+    return { from: { fen, uci: e.uci }, mine: sure && fen.split(' ')[1] === me && e.fen.split(' ')[1] !== me };
   }
 
   // Call once per camera frame. meta is what requestVideoFrameCallback gives (captureTime), when there is one.
@@ -454,13 +487,14 @@ export function createController({
       if (shot) { meter.mark('grab', grabMs); meter.mark('diff', Math.max(0, t1 - t0 - grabMs - findMs)); }
     }
 
-    let position = null, trouble = null, started = false, read = null;
+    let position = null, trouble = null, started = false, read = null, count = 0;
+    const sure = phase === 'tracking' && !turnGuessed && !squares?.length && !reading;      // the shown position was certain
     for (let i = 0; i < events.length; i++) {
       const e = events[i];
       if (e.type === 'board') boardCame(tFrame);
       else if (e.type === 'gone') boardLeft();
       else if (POSITION_EVENTS.has(e.type)) {
-        position = e; trouble = null;
+        position = e; trouble = null; count++;
         if (e.type === 'start' && !e.joined) started = true;
         if (e.type === 'read') read = e;
       } else trouble = e;
@@ -473,7 +507,7 @@ export function createController({
       if (read) takeReading(read);
       else if (position.type !== 'start') { squares = null; turnGuessed = false; }
       if (look && look.fen == null) look.fen = position.fen;
-      const { lookup, draw } = showPosition(position.fen, position.orientation);
+      const { lookup, draw } = showPosition(position.fen, position.orientation, step(position, read, count, sure));
       const end = now();
       // The tracker does the diff and the decision in one call. It may report the split in
       // tracker.timings, otherwise the whole call counts as diff.
@@ -510,6 +544,7 @@ export function createController({
 
     const state = tracker.state();
     phase = state.phase;
+    if (check) judge(state);
     if (trouble?.type === 'unsure') {
       // The tracker asks about an unknown board look early. One bad picture while the phone still swings is no
       // reason to say so on the screen, that waits until the board has been in the picture for a while (below).
@@ -554,9 +589,9 @@ export function createController({
     phase = s.phase;
     if (s.fen && phase !== 'searching') showPosition(s.fen, s.orientation);
     else {
-      fen = null; suggestion = null; selectedUci = null; generation++;
+      fen = null; suggestion = null; selectedUci = null; score = null; scoreNow = false; check = null; generation++;
       if (s.orientation) orientation = s.orientation;
-      ui.set(status({ fen: null, suggestion: null, selectedUci: null, lineTree: null, message: '' }));
+      ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '' }));
     }
   }
 
@@ -654,6 +689,14 @@ export function createController({
     noteAnswer(suggestion);
     if (look?.fen === fen && onLook) { const l = look; later(() => onLook(l)); }
     queueWords();
+  });
+
+  brain.on('score', (s) => {
+    if (disposed || !s || s.fen !== fen) return;
+    scoreNow = true;
+    if (score && score.cp === s.cp && score.mate === s.mate) return;
+    score = s.mate != null ? { mate: s.mate } : { cp: s.cp };
+    ui.set({ score });
   });
 
   try {
