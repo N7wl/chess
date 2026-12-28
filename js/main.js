@@ -22,6 +22,8 @@ import { createChangeWatch } from './core/change.js';
 import { createFailoverPool, createMiniPool } from './core/mini-pool.js';
 import { createController } from './controller.js';
 import { createTracker } from './vision/tracker.js';
+import { createSecondReader, TRACKER_WITH_SECOND } from './vision/second-reader.js';
+import { createLearnedReader } from './vision/reader-ml-client.js';
 import * as finder from './vision/finder.js';
 import { createBrain } from './engine/brain.js';
 import { createRegistry, loadExtra, pickerList, DEFAULT_ENGINE, EXTRA_PATH } from './engine/registry.js';
@@ -55,10 +57,21 @@ function note(key, value) {
 }
 
 // ---- debug hook, only with ?debug in the address. The end to end test reads it. ----
-let tracker = createTracker();
+// Two readers. The tracker reads the board with its built-in piece looks, the trained reader (reader-ml.js, in a
+// worker) reads the same picture, and second-reader.js decides what is believed. With the two together the tracker
+// no longer takes a weak reading by itself (twiceRead). ?second=off gives the tracker alone, as it was before.
+const twoReaders = params.get('second') !== 'off';
+let tracker = createTracker(twoReaders ? { ...TRACKER_WITH_SECOND } : {});
+const learned = twoReaders ? createLearnedReader() : null;
+let oneLook = null;       // a tracker of its own for one-look reads, so the one that follows the game is never touched
+const secondReader = twoReaders ? createSecondReader({
+  readB: learned,
+  readA: (board) => (oneLook ??= createTracker()).readNow(board),
+}) : null;
 const hook = debug ? {
   log: [], shown: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
-  state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes } }),
+  work: [], cam: { callbacks: 0, first: null, last: null },     // the cost of every frame, and how many pictures the camera handed over
+  state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes }, second: secondReader ? { ...secondReader.stats(), reader: learned.info() } : null }),
   timings: () => ({ meter: meter.snapshot(), moves: controller?.timings() ?? [] }),
   trace: params.has('trace') ? [] : null,      // what the tracker thought on every frame, for looking into a failed read
   boards: params.get('trace') === 'boards' ? new Map() : null,   // and the board pictures it was given while it could not read
@@ -246,25 +259,38 @@ firstLoad.then(() => { if (hook) hook.boot.netsReady = now() - hook.boot.t0; });
 
 // ---- camera and grabber ----
 let camera = null, grabber = null, starting = false, grabberKey = '', wanted = false;
-let createGrabber = null, openCamera = null;
-const visionModules = Promise.all([import('./vision/camera.js'), import('./vision/grabber.js')])
-  .then(([c, g]) => { openCamera = c.openCamera; createGrabber = g.createGrabber; });
+let createGrabber = null, openCamera = null, pick = null;
+const visionModules = Promise.all([import('./vision/camera.js'), import('./vision/grabber.js'), import('./vision/camera-pick.js')])
+  .then(([c, g, p]) => { openCamera = c.openCamera; createGrabber = g.createGrabber; pick = p; });
 visionModules.catch(() => {});
 
 const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
 const cameraInfo = () => (camera ? {
-  width: video.videoWidth, height: video.videoHeight, fps: camera.fps, mode: grabber?.mode ?? null,
-  rvfc: hasRvfc, constraints: camera.constraints ?? null,
+  width: video.videoWidth, height: video.videoHeight, fps: camera.fps, mode: grabber?.mode ?? null, cameras: camera.cameras?.length ?? 0, picked: !!camera.picked,
+  rvfc: hasRvfc, constraints: camera.constraints ?? null, proof: grabber?.proof ?? null, label: camera.track.label,
 } : null);
 
 // The controller is built before the camera exists, so it talks to this stand-in.
 const lazyGrabber = {
   // one camera picture for all the work of a frame. In a test the number of that very picture is read here.
-  hold: () => { const ok = grabber ? grabber.hold() : false; if (ok && hook?.readCode) hook.readCode(grabber.picture); return ok; },
+  hold: () => { const ok = grabber ? grabber.hold() : false; if (ok && hook?.readCode && !hook.codeSoon) hook.readCode(grabber.picture); return ok; },
   release: () => grabber?.release(),
   grab: () => (grabber ? grabber.grab() : null),
   grabFull: (side) => (grabber ? grabber.grabFull(side) : null),
   setCorners: (c) => grabber?.setCorners(c),
+  // one read of the board region per frame: the corners are followed in it and the board is cut out of it.
+  // ?follow=0 switches the cheap corner follower off, for comparing in tests
+  ...(params.get('follow') !== '0' && {
+    band: (c) => (grabber ? grabber.band(c) : null), warp: (c) => (grabber ? grabber.warp(c) : null),
+    // Called before the work of a frame, with the place the board should be at (or null). The grabber may answer
+    // with a promise of the board region read from the camera's own planes. In a test the number of the camera
+    // picture is read first, the same way.
+    prepare(c) {
+      const band = c && grabber ? grabber.bandSoon(c) : null;
+      const code = hook?.codeSoon ? hook.codeSoon(grabber?.picture) : null;
+      return code ? code.then(() => band) : band;
+    },
+  }),
 };
 
 // The camera picture is the main screen, the screen module puts the video where it wants it. A screen that does not
@@ -298,7 +324,11 @@ function rememberGrabberMode() {
 // Firefox) the screen refresh is used and a picture that was already handled is skipped.
 let lastPicture = -1, sameCount = 0, framesSeen = 0;
 const nextFrame = hasRvfc
-  ? (cb) => video.requestVideoFrameCallback((ts, meta) => { framesSeen++; cb(ts, meta); })
+  ? (cb) => video.requestVideoFrameCallback((ts, meta) => {
+    framesSeen++;
+    if (hook) { hook.cam.callbacks++; hook.cam.first ??= meta.presentedFrames; hook.cam.last = meta.presentedFrames; }
+    cb(ts, meta);
+  })
   : (cb) => requestAnimationFrame(function tick(ts) {
     const at = video.currentTime;
     if (at === lastPicture && ++sameCount < 4) { requestAnimationFrame(tick); return; }
@@ -315,8 +345,14 @@ async function startCamera() {
   pwa?.keepAwake().catch(() => {});      // inside the tap when there was one
   try {
     await visionModules;
+    // The size of the camera picture. Small is enough for the read and costs the least. The bigger picture looks
+    // sharper, it is asked for once this phone was measured to read it just as fast (judgeSize below).
+    // ?cam=1280x720 asks for one size, for tests.
+    const asked = /^(\d+)x(\d+)$/.exec(params.get('cam') ?? '');
+    const size = asked ? { width: +asked[1], height: +asked[2] } : store.getFor('cameraSizes', store.get('camera') ?? 'main') === 'big' ? pick.BIG_SIZE : pick.SMALL_SIZE;
     // A phone in the hand needs focus and exposure that keep adjusting, so nothing is locked.
-    camera = await openCamera({ video, lock: false });
+    // The main back camera is opened, or the one the user switched to on an earlier visit.
+    camera = await openCamera({ video, lock: false, ...size, deviceId: store.get('camera') ?? undefined });
   } catch (err) {
     starting = false;
     const blocked = err?.code === 'denied';
@@ -332,7 +368,8 @@ async function startCamera() {
   grabberKey = `${video.videoWidth}x${video.videoHeight}|${camera.track.label}`.slice(0, 80);
   try {
     // ?grabber=webgl (or 2d, webcodecs) forces one way of reading the picture, for tests
-    grabber = createGrabber({ source: video, size: BOARD, mode: params.get('grabber') ?? store.getFor('grabberModes', grabberKey) ?? 'auto' });
+    // ?planes=0 keeps to the canvas way of reading the picture
+    grabber = createGrabber({ source: video, size: BOARD, mode: params.get('grabber') ?? store.getFor('grabberModes', grabberKey) ?? 'auto', planes: params.get('planes') !== '0' });
   } catch (err) {
     stopCamera('error', `The camera picture cannot be read on this phone (${text(err)}).`);
     return;
@@ -345,11 +382,41 @@ async function startCamera() {
   } catch { /* the grabber falls back by itself on the first real grab */ }
   const mine = camera;
   camera.track.addEventListener('ended', () => { if (camera === mine) cameraLost(); });
+  // more than one back camera: settings gets its "Switch camera" entry
+  const cams = camera.cameras ?? [], at = Math.max(0, cams.findIndex((c) => c.deviceId === camera.deviceId));
+  ui.set({ cameraChoice: cams.length > 1 ? { name: pick.cameraName(at, cams.length) } : null });
+  judged = { at: now(), frames: 0, drops: 0 };
   ui.set({ cameraStatus: 'on' });    // the screen knows exactly: off, starting, on, denied, error, stopped
   showPreview(true);
   note('camera', '');
   if (hook) hook.boot.cameraOn = now() - hook.boot.t0;
   controller.start(nextFrame);
+}
+
+// The next back camera, in turn. The choice is remembered. The main camera is the default, so it is not stored.
+async function switchCamera() {
+  const cams = camera?.cameras ?? [];
+  if (cams.length < 2 || starting) return;
+  const at = Math.max(0, cams.findIndex((c) => c.deviceId === camera.deviceId)), next = cams[(at + 1) % cams.length];
+  store.set('camera', next.deviceId === cams[0].deviceId ? null : next.deviceId);
+  if (hook) hook.boot.switched = (hook.boot.switched ?? 0) + 1;
+  stopCamera('starting', '');
+  await startCamera();
+}
+
+// Is the bigger camera picture free on this phone? Judged from the work of the frames while a board is followed,
+// and used at the next camera start, so the picture never changes size in the middle of a look.
+let judged = { at: 0, frames: 0, drops: 0 };
+function judgeSize() {
+  if (!camera || !grabber || params.get('cam') || !controller.state().inView) return;
+  const l = controller.load(), frames = (l.checks ?? 0) + (l.skips ?? 0);
+  if (!judged.frames) { judged = { at: now(), frames, drops: l.drops }; return; }
+  const n = frames - judged.frames, let_go = l.drops - judged.drops;
+  if (n < 150) return;
+  const key = store.get('camera') ?? 'main', big = Math.max(video.videoWidth, video.videoHeight) > 800;
+  if (!big && grabber.mode === 'planes' && l.work < 5 && let_go < 0.05 * n) store.setFor('cameraSizes', key, 'big');
+  else if (big && (l.work > 12 || let_go > 0.2 * n)) store.setFor('cameraSizes', key, 'small');
+  judged = { at: now(), frames, drops: l.drops };
 }
 
 function stopCamera(status, message) {
@@ -398,6 +465,7 @@ addEventListener('pageshow', (e) => { if (e.persisted && wanted && !camera) rest
 // told to play again, and when that does not help the camera is opened again.
 let framesAtCheck = -1, stalls = 0;
 setInterval(() => {
+  judgeSize();
   if (!camera || document.visibilityState !== 'visible') { framesAtCheck = -1; stalls = 0; return; }
   if (framesAtCheck !== framesSeen) stalls = 0;
   else if (++stalls > 1 || camera.track.readyState !== 'live') { stalls = 0; cameraLost(); }
@@ -417,7 +485,8 @@ function speedTest() {
 let gameOver = null;
 controller = createController({
   grabber: lazyGrabber, finder, tracker, brain, ui, explain: { reasonFor, explainMove, explainCompare },
-  store, meter, watch,
+  store, meter, watch, secondReader,
+  probe: hook ? (row) => { row.frame = hook.frame; hook.work.push(row); if (hook.work.length > 8000) hook.work.shift(); } : null,
   sourceSize: () => [video.videoWidth, video.videoHeight],
   settings: { engineId: savedEngine ?? DEFAULT_ENGINE, level: store.get('level') },
   onStartCamera: startCamera,
@@ -454,6 +523,7 @@ ui.on('setLevel', (level) => {
   for (const e of netEngines.values()) e.preload?.(level)?.catch?.(() => {});
 });
 ui.on('recalibrate', fresh);
+ui.on('switchCamera', switchCamera);
 ui.set({ cameraStatus: 'off', speak: store.get('speak'), theme: store.get('theme') });
 drawPicker();
 if (hook) {
@@ -479,20 +549,37 @@ if (hook) {
     const cv = document.createElement('canvas');
     cv.width = 16; cv.height = 1;
     const cx = cv.getContext('2d', { willReadFrequently: true });
-    hook.readCode = (picture) => {
-      const h = video.videoHeight;
-      if (!h) return;
-      cx.drawImage(picture, 0, h - 8, 128, 8, 0, 0, 16, 1);
-      const d = cx.getImageData(0, 0, 16, 1).data;
+    const take = (bit) => {
       let n = 0, sum = 0, check = 0;
-      for (let i = 0; i < 12; i++) if (d[i * 4 + 1] > 60) n |= 1 << i;
-      for (let i = 0; i < 4; i++) if (d[(12 + i) * 4 + 1] > 60) check |= 1 << i;
+      for (let i = 0; i < 12; i++) if (bit(i)) n |= 1 << i;
+      for (let i = 0; i < 4; i++) if (bit(12 + i)) check |= 1 << i;
       for (let v = n; v; v >>= 4) sum += v & 15;
       if ((sum + 5) % 16 !== check || n === hook.frame) return;
       hook.frame = n;
       hook.frames.push({ at: now(), frame: n });
       if (hook.frames.length > 6000) hook.frames.shift();
     };
+    hook.readCode = (picture) => {
+      const h = video.videoHeight;
+      if (!h) return;
+      cx.drawImage(picture, 0, h - 8, 128, 8, 0, 0, 16, 1);
+      const d = cx.getImageData(0, 0, 16, 1).data;
+      take((i) => d[i * 4 + 1] > 60);
+    };
+    // The same from the camera's own brightness plane, which costs next to nothing: drawing the picture on a canvas
+    // just to read the number would cost as much as all the real work of a frame. Used when the picture can be read
+    // that way (?code=canvas keeps the old way).
+    const strip = new Uint8Array(4096);
+    if (typeof VideoFrame !== 'undefined' && params.get('code') !== 'canvas') {
+      hook.codeSoon = (picture) => {
+        const h = video.videoHeight;
+        if (!(picture instanceof VideoFrame) || !h || picture.format == null || !/^(I420|NV12)/.test(picture.format)) { if (picture && h) hook.readCode(picture); return null; }
+        return picture.copyTo(strip, { rect: { x: 0, y: h - 8, width: 128, height: 8 } }).then((layout) => {
+          const o = layout[0].offset + 4 * layout[0].stride + 4;
+          take((i) => strip[o + i * 8] > 75);
+        }, () => { hook.readCode(picture); });
+      };
+    }
   }
 }
 // ---- warm the picture code ----

@@ -5,13 +5,14 @@
 //   pickEngine id | setLevel 0..1 | selectMove uci or null | tapSquare 'e4'
 //   setPiece { square, piece } (piece like 'wP' or 'bK', the tracker format, or null for empty)
 //   setTurn 'w' or 'b' | toggleSpeak true or false | setTheme 'dark' or 'light'
-//   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow have no payload
+//   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow, switchCamera have no payload
 // engines is the picker list: [{ id, name, hasLevels, note, license, source, state, loadText }]
 //   state 'loading' or 'failed' is shown on the row, note is the one line under the name
 // Extra state fields, all optional:
 //   boardFound, squares, preview, corners, loading, offlineReady, gameOver, speak   (see views.js)
 //   reading true while one look at the board is being read, readProblem 'unknown-look', 'no-board' or another code
 //   theme 'dark' (default) or 'light'
+//   cameraChoice { name } when the phone has more than one back camera: settings then offers "Switch camera"
 //   suggestion.moves[i].explain  one or two sentences about the move, may arrive after the move itself
 // The camera picture and the marks on it:
 //   preview  the video element (or a canvas). It fills the screen, cut like object-fit cover.
@@ -208,10 +209,13 @@ export function createUI(root) {
   });
   const cam = el('p', 'ch-small');
   const licences = el('div', 'ch-small ch-licence');
+  // only on a phone with more than one back camera. The second line says which one is in use.
+  const camBtn = tool('Switch camera', '', () => emit('switchCamera'));
+  camBtn.hidden = true;
   settings.append(speakBtn, themeBtn,
     tool('Flip board', 'Put the other colour at the bottom', () => emit('flip')),
     tool('Recalibrate', 'Find and learn the board again', () => emit('recalibrate')),
-    tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), cam, licences);
+    tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), camBtn, cam, licences);
 
   // Every engine with its one line. The level sits above the list, it belongs to the chosen engine.
   const engineSheet = makeSheet('Engine');
@@ -756,6 +760,7 @@ export function createUI(root) {
       if (loading) drawLoading();
       if (speakIn) drawSpeak();
       if (themeIn) drawTheme();
+      if ('cameraChoice' in patch) { show(camBtn, !!state.cameraChoice); setText(camBtn.lastChild, state.cameraChoice?.name ?? ''); }
       if (moves) drawTurn();
       if (position && state.speak) say();
     },

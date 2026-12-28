@@ -12,7 +12,7 @@
 const isId = (v) => typeof v === 'string' && v.length > 0;
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
 const isPoint = (p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
-const GRABBER_MODES = new Set(['webgl', '2d', 'webcodecs']);
+const GRABBER_MODES = new Set(['webgl', '2d', 'webcodecs', 'planes']);
 
 // Raise `v` when the meaning or shape of one entry changes. Saved data with another version is ignored.
 // null means "not known yet", so the caller picks or measures.
@@ -26,6 +26,9 @@ export const SCHEMA = {
   speak: { v: 1, def: () => false, ok: (x) => typeof x === 'boolean' },
   theme: { v: 1, def: () => 'dark', ok: (x) => x === 'dark' || x === 'light' },
   cameraUsed: { v: 1, def: () => false, ok: (x) => typeof x === 'boolean' },   // the camera ran here before, so it may start by itself
+  camera: { v: 1, def: () => null, ok: (x) => x === null || isId(x) },          // the back camera the user switched to, by device id
+  // per camera: 'big' when this phone was measured to read the bigger camera picture just as fast, 'small' when not
+  cameraSizes: { v: 1, def: () => ({}), ok: (x) => isPlain(x) && Object.values(x).every((m) => m === 'big' || m === 'small') },
 };
 
 // Typed arrays do not survive plain JSON, and the tracker calibration may hold them.

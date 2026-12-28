@@ -14,11 +14,13 @@
 // meter is core/timings.js and watch is core/change.js. With both, every followed move gets a measured delay
 // from the first changed camera frame to the drawn move, which is also what the screen shows.
 // onFound(corners), onGone(), onPosition(fen, orientation) and onLook(look) are told later, off the fast path.
+// probe(row) is for the test rig: it gets the cost of every frame. Leave it out in the app.
 //
 // What the screen gets besides the position: boardFound, corners (camera pixels, on every frame they change, through
 // ui.setOverlay when the screen has it), reading, readProblem ('unknown-look', 'no-board', 'unclear'), squares
 // (doubtful squares), turnGuessed, and suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
+import { createFollower } from './vision/follow.js';
 import { createGameLine } from './core/game-line.js';
 
 const CALIBRATION_KEY = 'chess-helper.looks';
@@ -32,11 +34,14 @@ export function createController({
   now = () => performance.now(),
   defer = (fn) => setTimeout(fn, 0),
   sourceSize = null, storage = null, store = null, meter = null, watch = null,
-  onStartCamera = null, onSpeedTest = null, onFound = null, onGone = null, onPosition = null, onLook = null,
+  onStartCamera = null, onSpeedTest = null, onFound = null, onGone = null, onPosition = null, onLook = null, probe = null,
   settings = { engineId: 'maia', level: 1 }, findEveryMs = 120, findSide = 320, historySize = 200,
   maxMoveDelayMs = 5000, readPatienceMs = 2500, askPatienceMs = 1500,
   steadyAfter = 15, steadyEvery = 4, deadBand = 0.5, boardSize = 128,
+  follower = null, share = 0.6, recheckEvery = 45, lead = 0.5,
 }) {
+  // A grabber that reads the board region once per frame (grabber.band) gets the cheap corner follower.
+  const follow = grabber.band ? follower ?? createFollower() : null;
   let current = { ...settings };
   let fen = null, orientation = null, phase = 'searching';
   let suggestion = null, selectedUci = null;
@@ -52,7 +57,12 @@ export function createController({
   let fullW = 0, fullH = 0, srcW = 0, srcH = 0;
   let nextSearchAt = -Infinity;   // looking for a board costs many ms, so it is spaced out
   let steadyRun = 0, sinceCheck = 0, sinceLast = 9, missRun = 0;   // sinceLast: frames since the corners were last checked
-  let work = 0, period = 33, lastStart = -1, dropped = false, drops = 0;   // how busy the frames keep the page
+  let work = 0, period = 33, lastStart = -1, debt = 0, drops = 0;   // how busy the frames keep the page
+  // the cheap corner follower: the band of the frame in work, where the board was aimed at, and the last two
+  // measured corner sets with their times (camera pixels), for guessing where the board is in the next frame
+  let strip = null, aim = null, viaBand = false, tNow = 0, sinceSure = 0, checks = 0, skips = 0, fallbacks = 0;
+  let lastC = null, prevC = null, tLast = 0, tPrev = 0;
+  let early = null, waiting = false;     // the band that was asked for before the frame's work, and a frame that waits for its pixels
   // scratch of the frame in work
   let shot = null, findMs = 0, grabMs = 0, missed = false;
   const blank = new Uint8ClampedArray(boardSize * boardSize * 4);
@@ -79,10 +89,34 @@ export function createController({
     sinceCheck = 0;
     return true;
   }
+  // Where the board should be in the frame in work: the last measured corners, moved on by a part of the last
+  // motion (a hand that drifts keeps drifting, a hand that trembles does not). A standing phone: where it was.
+  function predict() {
+    if (steadyRun >= steadyAfter || !lastC) return cornersFull;
+    const span = tLast - tPrev, since = tNow - tLast;
+    if (!prevC || !(span > 0 && span < 120 && since > 0 && since < 120)) return lastC;
+    const k = lead * since / span;
+    return lastC.map((c, i) => [c[0] + k * (c[0] - prevC[i][0]), c[1] + k * (c[1] - prevC[i][1])]);
+  }
+  function measured(c) {
+    prevC = lastC; tPrev = tLast;
+    lastC = c; tLast = tNow;
+  }
   // The two functions the watcher calls. A frame that is not due costs nothing: no picture is taken and the
   // corners stay as they are.
   function full() {
     const t = now();
+    viaBand = false;
+    if (inView && follow && cornersFull && fullW && srcW) {
+      // One read of the board region. The corners are followed in it and the board is cut out of it.
+      // (a grabber that reads the camera's own planes was asked before the work began and has answered by now)
+      if (early) { strip = early; early = null; }
+      else { aim = predict(); strip = grabber.band(aim); }
+      grabMs += now() - t;
+      if (!strip) return null;
+      viaBand = true;
+      return strip;
+    }
     if (inView ? !checkDue() : t < nextSearchAt) return NO_PICTURE;
     const f = grabber.grabFull(findSide);
     findMs += now() - t;
@@ -90,7 +124,46 @@ export function createController({
     fullW = f.width; fullH = f.height;
     return f;
   }
+  // The corner check on the band. Returns what findBoard returns, in the pixel units of the search picture.
+  function followBoard(hint) {
+    const t = now();
+    const standing = steadyRun >= steadyAfter;
+    // A phone on a stand: when nothing moved on the grid lines since the corners were last measured, there is nothing to check.
+    if (standing && ++sinceSure < recheckEvery && !follow.moved(strip)) { skips++; findMs += now() - t; return { corners: applied, score: 1 }; }
+    let r = follow.follow(strip, aim);
+    if (!r) r = follow.follow(strip, cornersFull, { half: 12 });      // a jerk: look further around the old place
+    checks++;
+    sinceLast = 0;
+    if (!r) {
+      // Not found near the old place. The full search has the last word (a board that jumped, or one that left).
+      fallbacks++;
+      follow.forget(); lastC = prevC = null;
+      findMs += now() - t;
+      const f = grabber.grabFull(findSide);
+      if (!f) return null;
+      fullW = f.width; fullH = f.height;
+      viaBand = false;
+      return findBoard(f.rgba, f.width, f.height, hint);
+    }
+    missRun = 0;
+    const kx = fullW / srcW || 1, ky = fullH / srcH || 1;
+    const c = r.corners.map(([x, y]) => [x * kx, y * ky]);
+    measured(r.corners);
+    // Inside the dead band the old corners stay, so a phone on a stand gives the tracker the very same view every frame.
+    if (applied && hint === applied && far(c, applied) < deadBand) {
+      if (++steadyRun >= steadyAfter) { sinceSure = 0; follow.signature(strip, cornersFull); }
+      findMs += now() - t;
+      return { corners: applied, score: 1 };
+    }
+    steadyRun = 0;
+    follow.forget();
+    findMs += now() - t;
+    return { corners: c, score: 1, exact: r.corners };
+  }
+  let exact = null;        // the corners of the frame in work in camera pixels, when the follower measured them
   function findBoard(rgba, width, height, hint) {
+    if (viaBand && hint) { const r = followBoard(hint); exact = r?.exact ?? null; return r; }
+    exact = null;
     if (!rgba) return hint ? { corners: hint, score: 1 } : null;
     const t = now();
     // corners from the frame just before need only a small fix
@@ -111,11 +184,13 @@ export function createController({
       applied = corners;
       const [w, h] = sourceSize?.() ?? [fullW, fullH];
       const sx = (w || fullW) / fullW, sy = (h || fullH) / fullH;
-      cornersFull = corners.map(([x, y]) => [x * sx, y * sy]);
+      cornersFull = exact ?? corners.map(([x, y]) => [x * sx, y * sy]);
       grabber.setCorners(cornersFull);
+      if (!exact) { lastC = prevC = null; follow?.forget(); }      // corners from the full search: the motion is not known
     }
     const t = now();
-    shot = grabber.grab();
+    // with a band in hand the board is cut out of it, the picture is not read a second time
+    shot = follow ? grabber.warp(cornersFull) : grabber.grab();
     grabMs += now() - t;
     return shot ? shot.board : blank;
   }
@@ -246,10 +321,9 @@ export function createController({
 
   // ---- where a reading of the board comes from ----
   // The tracker reads the board by itself and says so with a 'read' event. takeReading is the one place such a
-  // reading enters the app, whoever made it. A second reader (for example vision/reader-ml.js) plugs in as
-  //   secondReader(boardRGBA) -> { ok, fen, orientation, turnKnown?, confidence, unsureSquares? } or null, or a promise of it
-  // It is asked off the fast path about the picture the tracker saw. When the tracker could not read the board the
-  // second reading is taken. When both read it, the squares they disagree on are marked as doubtful.
+  // reading enters the app, whoever made it. A second reader plugs in as
+  //   secondReader(boardRGBA, context) -> a verdict, or null, or a promise of it
+  // It is asked off the fast path about the picture the tracker saw, never inside a camera frame.
   function takeReading(r) {
     squares = r.unsureSquares?.length ? r.unsureSquares.slice(0, 8) : null;
     fromTracker = false;
@@ -257,35 +331,47 @@ export function createController({
     reading = false; problem = null; askedAt = -1;
     if (look && look.readAt == null) { look.readAt = now(); look.source = r.source ?? null; look.kept = r.kept ?? null; look.lookName = r.look ?? null; look.turnKnown = r.turnKnown !== false; look.confidence = r.confidence ?? null; }
   }
-  const placement = (f) => {
-    const out = [];
-    for (const ch of f.split(' ')[0]) { if (ch === '/') continue; if (ch >= '1' && ch <= '8') for (let i = 0; i < +ch; i++) out.push(''); else out.push(ch); }
-    return out;
-  };
+  // vision/second-reader.js is that reader with the rules of who is believed. It gets (boardRGBA, { own, tracker,
+  // shown, orientation, look }) and answers with a verdict: ok with a fen to go on from (same: it is what the screen
+  // shows), retract (the readers are sure of different positions, nothing may be shown), squares, again.
+  // askSecond(read) checks a reading the tracker took. askSecond(null) is called once a frame while there is
+  // something to ask: no reading yet, a doubt of the tracker, or a check that wants one more picture.
+  let asking = false, unchecked = null, uncheckedAt = 0, askAfter = 0;
   function askSecond(own) {
-    if (!secondReader || !shot) return;
-    const picture = shot.board.slice(), g = generation;
+    if (own) { unchecked = own; uncheckedAt = generation; } else if (unchecked && uncheckedAt !== generation) unchecked = null;
+    own = unchecked;
+    if (!secondReader || !shot || asking || (!own && now() < askAfter)) return;
+    asking = true;
+    const picture = shot.board.slice(), g = generation, l = look;
     later(async () => {
       let r = null;
-      try { r = await secondReader(picture); } catch { return; }
-      if (disposed || g !== generation || !r?.ok || !r.fen) return;
-      if (!own) {
-        // the tracker has no reading: go on with this one
-        if ((r.confidence ?? 0) < 0.5 || !inView) return;
-        tracker.reset(r.fen, r.orientation);
+      try { r = await secondReader(picture, { own, tracker: tracker.state(), shown: phase === 'searching' ? null : fen, orientation, look: l?.boardAt ?? 0 }); } catch { askAfter = now() + 500; }
+      asking = false;
+      if (unchecked === own && (g !== generation || !r?.again)) unchecked = null;
+      if (disposed || !r || g !== generation || l !== look || !inView) return;      // the screen moved on while it read
+      askAfter = now() + (r.waitMs ?? 0);
+      if (l) { l.by = r.by ?? l.by ?? null; l.second = r.action; }
+      if (r.ok && r.fen) {
+        if (r.same) { if (squares && !fromTracker) { squares = null; sendStatus(); } return; }      // both say what the screen shows
+        // the tracker goes on from this reading, and keeps the game when the reading fits it
+        const ev = tracker.take ? tracker.take(r.fen, r.orientation, r) : (tracker.reset(r.fen, r.orientation), []);
+        const st = tracker.state(), e = ev.find((x) => x.type === 'read');
         phase = 'tracking';
-        takeReading({ ...r, source: r.source ?? 'second-reader', kept: false });
-        if (look) look.fen = r.fen;
-        showPosition(r.fen, r.orientation);
-        return;
+        takeReading({ ...r, ...e, source: 'second-reader', kept: e?.kept ?? false });
+        if (look) look.fen = st.fen ?? r.fen;
+        if (ev.length) later(() => { for (const x of ev) line.feed(x); });
+        showPosition(st.fen ?? r.fen, r.orientation);
+      } else if (r.retract && fen) {
+        // sure of different positions: the move comes off the screen and the board is read again until they agree
+        tracker.lookAgain?.(); tracker.distrust?.(fen);
+        squares = r.squares?.length ? r.squares.slice(0, 8) : null; fromTracker = false;
+        seenAt = now(); reading = true;
+        syncFromTracker();
+      } else if (own && r.squares?.length) {
+        squares = [...new Set([...(squares ?? []), ...r.squares])].slice(0, 8);
+        fromTracker = false;
+        sendStatus();
       }
-      if (r.orientation && r.orientation !== orientation) return;
-      const a = placement(own.fen), b = placement(r.fen), diff = [];
-      for (let i = 0; i < 64; i++) if (a[i] !== b[i]) diff.push('abcdefgh'[i & 7] + (8 - (i >> 3)));
-      if (!diff.length) return;
-      squares = [...new Set([...(squares ?? []), ...diff])].slice(0, 8);
-      fromTracker = false;
-      sendStatus();
     });
   }
 
@@ -301,6 +387,7 @@ export function createController({
   }
   function boardLeft() {
     inView = false; applied = null; cornersFull = null; reading = false; missRun = 0;
+    lastC = prevC = null; strip = null; follow?.forget();
     if (problem !== 'no-board') problem = null;
     look = null;
     if (onGone) later(() => onGone());
@@ -318,19 +405,43 @@ export function createController({
   function frame(meta) {
     if (disposed) return null;
     const t0 = now();
-    // A slow phone: when the work of a frame takes most of the time between two frames, every other frame is let
-    // go untouched, so the screen and the engines get their turn. Frames are dropped, never kept for later.
-    if (lastStart >= 0) period += 0.1 * (Math.min(200, t0 - lastStart) - period);
+    // A slow phone lets whole frames go. Frames are dropped, never kept for later.
+    // The budget: the camera frames may use up to `share` of the page's time. Every frame's work is put on a
+    // bill, and time passing pays the bill off at that rate. While more than one frame's allowance is unpaid the
+    // frame is let go untouched, so the screen, the answers of the engines and the taps get their turn.
+    const gap = lastStart >= 0 ? Math.min(200, t0 - lastStart) : period;
+    if (lastStart >= 0) period += 0.1 * (gap - period);
     lastStart = t0;
-    if (work > 0.6 * period && !dropped) { dropped = true; drops++; return null; }
-    dropped = false;
-    grabber.hold?.();        // one camera picture for everything this frame does
-    try { return work1(t0, meta); } finally { grabber.release?.(); }
-  }
-  function work1(t0, meta) {
+    debt = Math.max(0, debt - share * gap);
+    if (debt > share * period) { drops++; if (probe) probe({ t0, dropped: true }); return null; }
+    if (waiting) { drops++; return null; }       // the frame before still waits for its pixels
     let tFrame = meta ? meta.captureTime ?? meta.presentationTime ?? t0 : t0;
     if (!(tFrame <= t0)) tFrame = t0;
-    shot = null; findMs = grabMs = 0; missed = false; sinceLast++;
+    tNow = tFrame;
+    grabber.hold?.();        // one camera picture for everything this frame does
+    // A grabber may hand the board region over a moment later (the camera's own planes, see grabber.js). It is
+    // asked now, with the place the board should be at, and the work goes on when the pixels are there.
+    let soon = null;
+    if (grabber.prepare) {
+      const following = inView && follow && cornersFull && fullW && srcW;
+      early = null;
+      try { soon = grabber.prepare(following ? (aim = predict()) : null); } catch { soon = null; }
+    }
+    if (soon && typeof soon.then === 'function') {
+      waiting = true;
+      const go = (b) => {
+        waiting = false;
+        if (disposed) { grabber.release?.(); return; }
+        early = b || null;
+        try { work1(t0, tFrame, now() - t0); } catch (err) { fail('A frame failed', err); } finally { early = null; grabber.release?.(); }
+      };
+      soon.then(go, () => go(null));
+      return null;
+    }
+    try { return work1(t0, tFrame, 0); } finally { grabber.release?.(); }
+  }
+  function work1(t0, tFrame, waited) {
+    shot = null; findMs = 0; grabMs = waited; missed = false; sinceLast++; strip = null; exact = null;
     if (sourceSize) {
       const [w, h] = sourceSize();
       if (w && (w !== srcW || h !== srcH)) { if (srcW) turned(); srcW = w; srcH = h; }
@@ -404,6 +515,7 @@ export function createController({
       // reason to say so on the screen, that waits until the board has been in the picture for a while (below).
       if (!UNKNOWN_LOOK.has(trouble.reason)) { squares = trouble.squares?.length ? trouble.squares : null; fromTracker = true; }
     } else if (fromTracker && phase !== 'unsure') { squares = null; fromTracker = false; }   // the tracker found its way again
+    if (secondReader && shot && inView && (unchecked || phase === 'searching' || (phase === 'unsure' && fromTracker))) askSecond(null);
     if (inView && phase === 'searching') {
       if (!problem) {
         reading = true;
@@ -422,7 +534,12 @@ export function createController({
     if (trouble?.type === 'lost') patch.message = 'Lost the board. Point the camera at it.';
     else if (trouble?.type === 'occluded') patch.message = 'Something is covering the board.';
     for (const k in patch) { ui.set(patch); break; }
-    work += 0.15 * (now() - t0 - work);
+    const spent = now() - t0;
+    work += 0.15 * (spent - work);
+    // one very long frame (a full board search on a busy phone) costs the next two or three frames at most
+    debt = Math.min(debt + spent, 4 * share * period);
+    // for the test rig only: what this frame cost, step by step
+    if (probe) probe({ t0, find: findMs, grab: grabMs, rest: spent - findMs - grabMs, total: spent, inView, steady: steadyRun >= steadyAfter, position: !!position, phase });
     return timings;
   }
 
@@ -585,7 +702,7 @@ export function createController({
     /** Every look at a board: when it came into the picture, was read, and when the first and the final move were drawn. */
     looks: () => looks.map((l) => ({ ...l })),
     /** How busy the camera frames keep the page: ms of work per frame, ms between frames, frames let go. */
-    load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter }),
+    load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter, checks, skips, fallbacks }),
     /** What the marks on the camera picture are drawn from right now. */
     overlay: () => ({ corners: shownCorners, orientation, uci: phase !== 'searching' && inView ? (selectedUci ?? suggestion?.moves?.[0]?.uci ?? null) : null }),
     state: () => ({ phase, fen, orientation, suggestion, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),

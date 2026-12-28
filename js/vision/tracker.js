@@ -25,6 +25,9 @@ export function createTracker(opts = {}) {
   const REREAD_MS = opts.rereadMs ?? 1000; // how long 'unsure' lasts before the whole board is read again
   const ASK_MS = opts.askMs ?? 1200;       // searching this long without known looks asks for the start position
   const MIN_QUALITY = opts.minQuality ?? 0.4;   // below this no known look explains the pieces in the picture
+  const TWICE = opts.twiceRead ?? 0.25;    // a reading that is not sure is taken when the next look says the same and both are at least this sure.
+                                           // With a second reader next to this one (vision/second-reader.js) the app sets it to 0.6 and leaves weak readings to the two together.
+  let distrusted = null, distrustedAt = -1e9, lastT = 0;   // a piece placement the second reader spoke against: not taken again for a while
 
   // per square buffers
   const bg = new Float32Array(192), abg = new Float32Array(192), base = new Float32Array(192), abase = new Float32Array(192), bg4 = new Float32Array(192);
@@ -53,7 +56,7 @@ export function createTracker(opts = {}) {
     reason = null; turnGuessed = false; searchSince = -1; asked = false; badList = []; tint.fill(0); tintAge.fill(0); orphanT.fill(-1e9); verifiedAt = -1; calm = false;
   }
   function reset(f, o) {
-    clearRun(); calibrated = false;
+    clearRun(); calibrated = false; distrusted = null;
     if (f) { chess = new Chess(f); fen = f; orientation = o || 'white'; phase = 'tracking'; loadPos(chess, pos); }
     else { chess = new Chess(START); fen = START; orientation = o || 'white'; phase = 'searching'; pos.fill(0); }
   }
@@ -866,7 +869,7 @@ export function createTracker(opts = {}) {
     return r;
   }
 
-  const readEvent = (r, t, extra) => ({ type: 'read', fen: r.fen, orientation: r.orientation, turn: r.turn, turnKnown: r.turnKnown, confidence: r.confidence, unsureSquares: r.doubtful, source: r.source, look: r.look, t, ...extra });
+  const readEvent = (r, t, extra) => ({ type: 'read', fen: r.fen, orientation: r.orientation, turn: r.turn, turnKnown: r.turnKnown, lastMove: r.lastMove ?? null, confidence: r.confidence, unsureSquares: r.doubtful, source: r.source, look: r.look, t, ...extra });
   // Take over a position that readBoard found
   function adopt(r, t) {
     clearRun(); orientation = r.orientation; chess = new Chess(r.fen); fen = chess.fen(); loadPos(chess, pos);
@@ -901,6 +904,34 @@ export function createTracker(opts = {}) {
     if (r.hot.length >= 2) { lastA = r.hot[0]; lastB = r.hot[1]; tintSeen = true; for (const i of r.hot) tint[i] = 1; }
     out.push(readEvent({ ...r, fen, turn: fen.split(' ')[1], turnKnown: true }, t, { kept: true }));
     return out;
+  }
+  /**
+   * Go on from a reading somebody else made (the second reader, vision/second-reader.js). Like a reading of its own:
+   * when it is the game that was followed before, or one or two legal moves on, the history is kept ('read' with
+   * kept: true after the moves), otherwise the game starts fresh here. Returns the events. The looks of the pieces
+   * are matched to the picture in the next quiet frames, as after reset(fen).
+   */
+  function take(f, o, info = {}) {
+    const t = lastT, place = f.split(' ')[0], old = prior ?? (phase !== 'searching' ? { chess, orientation } : null);
+    const path = old && old.orientation === o ? pathTo(old.chess, place) : null;
+    const known = info.turnKnown !== false, extra = { source: 'second-reader', look: info.look ?? null, turnKnown: known, confidence: info.confidence ?? 0.9, unsureSquares: info.unsureSquares ?? [], lastMove: info.lastMove ?? null };
+    if (path) {
+      const c = new Chess(old.chess.fen()), moved = [];
+      for (const m of path) { c.move(m.san); moved.push({ type: 'move', uci: m.from + m.to + (m.promotion || ''), san: m.san, fen: c.fen(), t, early: false, confidence: extra.confidence }); }
+      // the same pieces with the other side to move is not the same game, unless the turn of the reading was only a guess
+      if (c.turn() === f.split(' ')[1] || !known) {
+        const keep = old.chess;
+        for (const m of path) keep.move(m.san);
+        clearRun(); calibrated = false; distrusted = null; prior = null;
+        chess = keep; fen = chess.fen(); orientation = o; phase = 'tracking'; loadPos(chess, pos); confidence = extra.confidence;
+        const l = chess.history({ verbose: true }).at(-1);
+        lastMove = l ? l.from + l.to + (l.promotion || '') : null;
+        return [...moved, { type: 'read', fen, orientation, turn: fen.split(' ')[1], t, ...extra, turnKnown: true, kept: true }];
+      }
+    }
+    reset(f, o); prior = null; confidence = extra.confidence; lastMove = extra.lastMove;
+    turnGuessed = !known; if (turnGuessed) reason = 'turn-guessed';
+    return [{ type: 'start', fen, orientation, t, joined: true, turn: fen.split(' ')[1], turnKnown: known, turnGuessed, confidence }, { type: 'read', fen, orientation, turn: fen.split(' ')[1], t, ...extra, kept: false }];
   }
   /** The board went out of view. Keep the game aside, search again, and read from scratch when a board is back. */
   function lookAgain() {
@@ -958,6 +989,7 @@ export function createTracker(opts = {}) {
 
   const NONE = Object.freeze([]);
   function push(d, t) {
+    lastT = t;
     const n = Math.sqrt(d.length >> 2) | 0;
     if (n !== N) { const looks = haveLooks; resize(n); if (looks) reason = 'looks-size-changed'; }
     const moved = features(d);
@@ -972,7 +1004,8 @@ export function createTracker(opts = {}) {
           lastRead = t;
           const r = readBoard();
           // a sure reading is taken at once, a less sure one when the next look says the same
-          if (r.ok) { if ((r.confidence >= 0.5 && r.turnKnown) || (r.fen === pendingFen && r.confidence >= 0.25)) return arrive(r, t); pendingFen = r.fen; reason = r.confidence >= 0.25 ? 'checking' : 'unclear'; badList = r.doubtful; }
+          if (r.ok && distrusted && t - distrustedAt < 3000 && r.fen.split(' ')[0] === distrusted) { reason = 'checking'; pendingFen = null; badList = r.doubtful; }
+          else if (r.ok) { if ((r.confidence >= 0.5 && r.confidence >= TWICE && r.turnKnown) || (r.fen === pendingFen && r.confidence >= TWICE)) return arrive(r, t); pendingFen = r.fen; reason = r.confidence >= 0.25 ? 'checking' : 'unclear'; badList = r.doubtful; }
           else { reason = r.reason; pendingFen = null; }
         }
       }
@@ -1135,7 +1168,9 @@ export function createTracker(opts = {}) {
   for (const l of opts.looks ?? (opts.builtIn === false ? [] : BUILT_IN)) addLook(l);
   reset(opts.fen, opts.orientation);
   return {
-    push, reset, readNow, readBoard: () => readBoard(false), lookAgain, exportLook, addLook,
+    push, reset, take, readNow, readBoard: () => readBoard(false), lookAgain, exportLook, addLook,
+    /** The second reader says this position is not what the picture shows: while searching, do not take it again for 3 seconds. */
+    distrust(f) { distrusted = f ? f.split(' ')[0] : null; distrustedAt = lastT; },
     looks: () => library.map((e) => ({ name: e.name, kind: e.kind })),
     _debug: () => ({ dbg, stable, noiseQ: median(dq), tN, tA, tB, cN, T1, bad: [...mm].map((v, i) => v ? idxSq(i) : null).filter(Boolean), gain: [...gain], tv: [...tv], tvKnown: [...tvKnown], D, classify, bestC, bestD, pos }),
     state: () => ({ phase, fen, orientation, turn: fen.split(' ')[1], lastMove, confidence, reason, turnGuessed, turnKnown: !turnGuessed, squares: badList, hasLooks: library.length > 0, look: active >= 0 ? library[active].name : null }),

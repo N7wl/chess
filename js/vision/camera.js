@@ -1,5 +1,5 @@
 // Opens the back camera tuned for low delay. Browser only.
-import { openTries, pickModes, pickLocks, pickAuto, droppedBetween, explainCameraError, mainBackCamera } from './camera-pick.js';
+import { openTries, pickModes, pickLocks, pickAuto, droppedBetween, explainCameraError, mainBackCamera, backCameras } from './camera-pick.js';
 
 export class CameraError extends Error {
   constructor({ code, message }, cause) {
@@ -26,22 +26,29 @@ export async function openCamera(opts = {}) {
   }
   // Some phones refuse the full wish list (size, rate and back camera together). Then ask for less, down to "any camera".
   // A refusal by the user or a camera that is busy ends the tries at once.
-  let stream = null, used = null, lastErr = null;
-  for (const constraints of openTries(opts)) {
+  let stream = null, used = null, lastErr = null, chosen = !!opts.deviceId;
+  const soft = (err) => /Overconstrained|NotFound|DevicesNotFound|TypeError|ConstraintNotSatisfied/.test(err?.name ?? '');
+  // A camera the user picked on an earlier visit comes first. When it is gone (another phone, cleared site data)
+  // the usual list follows, as if nothing had been picked.
+  const tries = chosen ? [...openTries(opts).slice(0, 2), ...openTries({ ...opts, deviceId: undefined })] : openTries(opts);
+  for (const constraints of tries) {
     try {
       stream = await navigator.mediaDevices.getUserMedia(constraints);
       used = constraints;
       break;
     } catch (err) {
       lastErr = err;
-      if (!/Overconstrained|NotFound|DevicesNotFound|TypeError|ConstraintNotSatisfied/.test(err?.name ?? '')) break;
+      if (!soft(err)) break;
     }
   }
   if (!stream) throw new CameraError(explainCameraError(lastErr), lastErr);
+  if (chosen && !used.video?.deviceId) chosen = false;
   // A phone with several back cameras may have opened a wide or a tele lens. Open the main one instead when it is known.
-  if (!opts.deviceId && navigator.mediaDevices.enumerateDevices) {
+  let devices = [];
+  try { devices = await navigator.mediaDevices.enumerateDevices?.() ?? []; } catch { /* no list, the camera that is open stays */ }
+  if (!chosen) {
     try {
-      const id = mainBackCamera(stream.getVideoTracks()[0]?.label, await navigator.mediaDevices.enumerateDevices());
+      const id = mainBackCamera(stream.getVideoTracks()[0]?.label, devices);
       if (id) {
         const better = await navigator.mediaDevices.getUserMedia(openTries({ ...opts, deviceId: id })[1]);
         for (const t of stream.getTracks()) t.stop();
@@ -180,6 +187,11 @@ export async function openCamera(opts = {}) {
     get settings() { return track.getSettings(); },
     get fps() { return readFps(); },
     constraints: used,
+    /** The back cameras of this phone, the main one first: [{ deviceId, label }]. Empty when the phone does not say. */
+    cameras: backCameras(devices).map(({ deviceId, label }) => ({ deviceId, label })),
+    /** The id of the camera that is open, and whether the user picked it. */
+    get deviceId() { return track.getSettings().deviceId ?? null; },
+    picked: chosen,
     locked: opts.lock === false ? Promise.resolve([]) : settleAndLock(),
     relock,
     stop,

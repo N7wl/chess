@@ -2,6 +2,11 @@
 
 export const FRAME_RATES = [120, 60, 30];
 export const DEFAULT_SIZE = { width: 1280, height: 720 };
+// What the app asks for. SMALL is enough to read a board that fills a third of the picture, and a canvas reads it
+// in a third of the time of BIG. BIG looks sharper on the phone screen. The app starts small and takes the big one
+// on later visits once it has measured that this phone reads it just as fast (main.js).
+export const SMALL_SIZE = { width: 640, height: 480 };
+export const BIG_SIZE = { width: 1280, height: 720 };
 
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 const clamp = (v, r) => Math.min(finite(r?.max) ? r.max : v, Math.max(finite(r?.min) ? r.min : v, v));
@@ -32,15 +37,48 @@ export function openTries(opts = {}) {
   return tries;
 }
 
+const FRONT = /front|user|selfie|facetime/i;
+const BACK = /back|rear|environment|world/i;
+// lenses that are no good for reading a screen: too wide, too close, too far, or not a colour camera at all
+const ODD_LENS = /ultra|wide|macro|tele|zoom|depth|mono|infra|\bir\b|tof|fish/i;
+
 /**
- * Android phones with several back cameras sometimes hand a wide or a tele lens to the browser. The main back camera
- * is the one the phone lists as "camera2 0, facing back". Given the label of the camera that was opened and the list
- * of devices, returns the id of the main back camera when another one was opened, else null.
+ * The back cameras in a device list (navigator.mediaDevices.enumerateDevices), the main one first, as
+ * [{ deviceId, label, score }]. Labels are only there once the camera was allowed, without them the list is empty.
+ * Android names its cameras "camera2 0, facing back", "camera2 2, facing back" and so on: number 0 is the main
+ * camera, the others are the wide, macro or tele lenses. An iPhone says "Back Camera", "Back Ultra Wide Camera".
+ */
+export function backCameras(devices = []) {
+  const out = [];
+  for (const d of devices) {
+    const label = d?.label || '';
+    if (d?.kind !== 'videoinput' || !d.deviceId || !BACK.test(label) || FRONT.test(label)) continue;
+    let score = 0;
+    const n = /camera2?\s*(\d+)/i.exec(label);
+    if (n) score -= +n[1];                       // the lower the number, the more it is the main camera
+    if (ODD_LENS.test(label)) score -= 100;
+    if (/dual|triple|quad/i.test(label)) score -= 1;   // a camera that switches lenses by itself, the plain one is steadier
+    out.push({ deviceId: d.deviceId, label, score });
+  }
+  return out.sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Android phones with several back cameras sometimes hand a wide or a tele lens to the browser, and a phone may
+ * open the front camera when it cannot do the wish list. Given the label of the camera that was opened and the list
+ * of devices, returns the id of the main back camera when a worse one was opened, else null.
  */
 export function mainBackCamera(label, devices = []) {
-  if (!/facing back/i.test(label || '') || /camera2? 0, facing back/i.test(label)) return null;
-  const main = devices.find((d) => d.kind === 'videoinput' && /camera2? 0, facing back/i.test(d.label || ''));
-  return main?.deviceId || null;
+  const list = backCameras(devices);
+  if (!list.length || !label) return null;
+  const best = list[0], opened = list.find((d) => d.label === label);
+  if (!opened) return FRONT.test(label) ? best.deviceId : null;      // a camera with an unknown name is left alone
+  return best.deviceId !== opened.deviceId && best.score > opened.score ? best.deviceId : null;
+}
+
+/** A short name for the settings screen: "Main camera", "Camera 2 of 3". i counts from 0 in the backCameras order. */
+export function cameraName(i, n) {
+  return i <= 0 ? (n > 1 ? `Main camera, 1 of ${n}` : 'Main camera') : `Camera ${i + 1} of ${n}`;
 }
 
 /** Frame rates worth trying, fastest first. Unknown capabilities give the whole list. */
