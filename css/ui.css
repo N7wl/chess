@@ -131,7 +131,10 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 /* the likely reply of the other side, a second quiet line. Only there while its switch is on. */
 .ch-strip.two { flex-wrap: wrap; padding: 9px 14px 9px 18px; row-gap: 0; }
 .ch-strip .next { flex: 0 0 100%; min-height: 16px; font: 400 12px/16px var(--font); color: var(--soft); white-space: nowrap; }
-.stale .ch-strip .next { color: var(--quiet); }
+/* a premove shares that line. Its words are the only ones there in the accent. */
+.ch-strip .next span:not(:empty) + b { margin-left: 12px; }
+.ch-strip .next b { font-weight: 500; color: var(--accent); }
+.stale .ch-strip .next, .stale .ch-strip .next b { color: var(--quiet); }
 .ch-explain p.next { display: block; min-height: 20px; font-size: 13px; color: var(--quiet); }
 .ch-wait { display: none; flex: 1; font: 400 14px/22px var(--font); color: var(--soft); }
 .ch-strip.waiting .ch-wait { display: block; }

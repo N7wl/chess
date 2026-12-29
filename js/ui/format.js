@@ -117,6 +117,14 @@ export function likelyReply(state) {
   return state.replies.find((r) => (focus ? r.after === focus.uci : !r.after)) || null;
 }
 
+// The move he can enter while the other side still thinks, or null. Never on his own turn, and never while the board or
+// the side to move is in doubt.
+export function premoveOf(state) {
+  if (!state.premoveOn || !state.premove || !state.fen || state.turnGuessed || state.phase === 'unsure' || currentMoves(state).length) return null;
+  const turn = state.turn || fenKey(state.fen).split(' ')[1];
+  return (turn === 'b') === isBlack(state.orientation) ? null : state.premove;
+}
+
 // Arrow outline as 7 points. Tail starts a little off the from-square centre, tip is at the to-square centre.
 // cell is the square size in pixels, width the shaft width and tail the gap at the start, both as a part of a square.
 export function arrowPoints(uci, orientation, cell, width = 0.2, tail = 0.25) {

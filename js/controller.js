@@ -21,7 +21,8 @@
 // (doubtful squares), turnGuessed, score (the Stockfish score from the user's side), flash { fen, square } when the
 // user's own move was bad, others (what the other engines would play, only while that switch is on), stronger
 // (Stockfish's move when it is clearly better than the marked one, only while its switch is on), replies
-// (the likely reply of the other side, only while its switch is on), and suggestion.moves[i].reason and .explain.
+// (the likely reply of the other side, only while its switch is on), premove (a move he can enter while the other side
+// thinks, only while its switch is on and only when it is safe), and suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
 import { createFollower } from './vision/follow.js';
 import { createGameLine } from './core/game-line.js';
@@ -52,6 +53,8 @@ export function createController({
   let others = null;        // [{ id, uci, san, cp | mate, pv, reason?, explain? }] for the shown position, or null
   let stronger = null;      // { id, uci, san, cp | mate, pv, reason?, explain? } for the shown position, or null
   let replies = null;       // [{ after, uci, san, p?, by }] for the shown position, or null. after null: the other side is to move
+  let premove = null;       // { uci, san, cp | mate, after, afterSan } while the other side is to move, or null
+  let offered = null;       // { fen, uci, next }: the last premove that was shown, where, and the position their move led to
   let generation = 0;       // goes up when the shown position changes, so late answers can be dropped
   let running = false, disposed = false;
   const history = [], looks = [];
@@ -327,12 +330,15 @@ export function createController({
     const prev = newFen === fen ? suggestion : null;   // the same position again: what is shown stays valid
     const side = orientation, had = fen;
     const other = newFen !== fen || (newOrientation ?? side) !== side;
-    const drop = { ...(others && other && { others: null }), ...(stronger && other && { stronger: null }), ...(replies && other && { replies: null }) };
-    const best = played?.mine ? brain.known?.(played.from.fen)?.best ?? null : null;
+    const drop = { ...(others && other && { others: null }), ...(stronger && other && { stronger: null }), ...(replies && other && { replies: null }), ...(premove && other && { premove: null }) };
+    // A premove the app itself offered is never called a mistake.
+    const wasOffered = !!offered && played?.from?.fen === offered.next && played.from.uci === offered.uci;
+    if (other && offered) offered = !offered.next && played?.from?.fen === offered.fen ? { ...offered, next: newFen } : null;
+    const best = played?.mine && !wasOffered ? brain.known?.(played.from.fen)?.best ?? null : null;
     fen = newFen;
     orientation = newOrientation ?? orientation ?? 'white';
     selectedUci = null;
-    if (other) others = stronger = replies = null;
+    if (other) others = stronger = replies = premove = null;
     generation++;
     const t0 = now();
     suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w', from: played?.from }) ?? (prev?.fen === fen ? prev : null), prev);
@@ -623,8 +629,8 @@ export function createController({
     phase = s.phase;
     if (s.fen && phase !== 'searching') showPosition(s.fen, s.orientation);
     else {
-      const drop = { ...(others && { others: null }), ...(stronger && { stronger: null }), ...(replies && { replies: null }) };
-      fen = null; suggestion = null; selectedUci = null; others = stronger = replies = null; score = null; scoreNow = false; check = null; generation++;
+      const drop = { ...(others && { others: null }), ...(stronger && { stronger: null }), ...(replies && { replies: null }), ...(premove && { premove: null }) };
+      fen = null; suggestion = null; selectedUci = null; others = stronger = replies = premove = offered = null; score = null; scoreNow = false; check = null; generation++;
       if (s.orientation) orientation = s.orientation;
       ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '', ...drop }));
     }
@@ -752,6 +758,15 @@ export function createController({
     ui.set({ replies });
   });
 
+  // A move he can enter while the other side thinks. move null when there is none any more.
+  brain.on('premove', (p) => {
+    if (disposed || !p || p.fen !== fen) return;      // about an older position
+    if (!p.move && !premove) return;
+    premove = p.move;
+    if (premove) offered = { fen, uci: premove.uci, next: null };
+    ui.set({ premove });
+  });
+
   brain.on('score', (s) => {
     if (disposed || !s || s.fen !== fen) return;
     scoreNow = true;
@@ -809,7 +824,7 @@ export function createController({
     load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter, checks, skips, fallbacks }),
     /** What the marks on the camera picture are drawn from right now. */
     overlay: () => ({ corners: shownCorners, orientation, uci: phase !== 'searching' && inView ? (selectedUci ?? suggestion?.moves?.[0]?.uci ?? null) : null }),
-    state: () => ({ phase, fen, orientation, suggestion, others, stronger, replies, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
+    state: () => ({ phase, fen, orientation, suggestion, others, stronger, replies, premove, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
     dispose() { running = false; disposed = true; brain.dispose(); },
   };
 }

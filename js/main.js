@@ -69,7 +69,7 @@ const secondReader = twoReaders ? createSecondReader({
   readA: (board) => (oneLook ??= createTracker()).readNow(board),
 }) : null;
 const hook = debug ? {
-  log: [], shown: [], others: [], replies: [], stronger: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
+  log: [], shown: [], others: [], replies: [], stronger: [], premoves: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
   work: [], cam: { callbacks: 0, first: null, last: null },     // the cost of every frame, and how many pictures the camera handed over
   state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes }, second: secondReader ? { ...secondReader.stats(), reader: learned.info() } : null }),
   timings: () => ({ meter: meter.snapshot(), moves: controller?.timings() ?? [] }),
@@ -109,13 +109,14 @@ if (hook) {
     ...(realUi.setOverlay && { setOverlay(o) { realUi.setOverlay(o); if (o && 'corners' in o) noteOverlay(o.corners); } }),
     set(patch) {
       realUi.set(patch);
-      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick', 'arrows', 'stronger', 'strongerOn', 'replies', 'replyOn', 'oppRating']) if (k in patch) hook.screen[k] = patch[k];
+      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick', 'arrows', 'stronger', 'strongerOn', 'replies', 'replyOn', 'oppRating', 'premove', 'premoveOn']) if (k in patch) hook.screen[k] = patch[k];
       if ('corners' in patch && !realUi.setOverlay) noteOverlay(patch.corners);
       if ('preview' in patch) hook.screen.preview = !!patch.preview;
       for (const k of ['phase', 'reading', 'readProblem', 'boardFound', 'turnGuessed']) if (k in patch) { keep(hook.states, { at: now(), frame: hook.frame, [k]: patch[k] }); }
       if (patch.others) keep(hook.others, { at: now(), frame: hook.frame, ids: patch.others.map((o) => o.id), ucis: patch.others.map((o) => o.uci) });
       if (patch.stronger) keep(hook.stronger, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, best: controller?.state().suggestion?.moves[0] ?? null, move: patch.stronger });
       if (patch.replies) keep(hook.replies, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, list: patch.replies });
+      if (patch.premove) keep(hook.premoves, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, move: patch.premove });
       if ('fen' in patch || 'suggestion' in patch) {
         const s = patch.suggestion;
         keep(hook.shown, {
@@ -286,6 +287,11 @@ function setReply() {
 // anyway, so it loads nothing and searches nothing. ?stronger=0 or ?stronger=1 sets it for one visit, for tests.
 const strongerAsked = params.get('stronger');
 const strongerOn = strongerAsked != null ? strongerAsked !== '0' : store.get('stronger');
+
+// "Premove": a move he can enter while the other side still thinks, only when it is safe (core/premove.js). Nothing is
+// loaded for it and nothing is searched while the switch is off. ?premove=1 or ?premove=0 sets it for one visit, for tests.
+const premoveAsked = params.get('premove');
+const premoveOn = premoveAsked != null ? premoveAsked !== '0' : store.get('premove');
 
 function drawPicker() {
   const states = loader.states();
@@ -589,6 +595,7 @@ ui.on('setOthers', (ids) => {
 ui.on('setArrows', (look) => store.set('arrows', look === 'plain' ? 'plain' : 'coloured'));
 ui.on('toggleStronger', (on) => { store.set('stronger', !!on); brain.setStronger(!!on); });
 ui.on('toggleReply', (on) => { replyOn = !!on; store.set('reply', replyOn); setReply(); });
+ui.on('togglePremove', (on) => { store.set('premove', !!on); brain.setPremove(!!on); });
 ui.on('setOppRating', (n) => { if (store.set('oppRating', n)) { oppRating = n; setReply(); } });
 ui.on('setTheme', (theme) => store.set('theme', theme === 'light' ? 'light' : 'dark'));
 ui.on('pickEngine', pickEngine);
@@ -598,9 +605,10 @@ ui.on('setLevel', (level) => {
 });
 ui.on('recalibrate', fresh);
 ui.on('switchCamera', switchCamera);
-ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme'), arrows: store.get('arrows'), strongerOn });
+ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme'), arrows: store.get('arrows'), strongerOn, premoveOn });
 setOthers();
 brain.setStronger(strongerOn);
+brain.setPremove(premoveOn);
 if (replyOn) setReply(); else ui.set({ oppRating });
 drawPicker();
 if (hook) {

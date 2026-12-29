@@ -6,7 +6,7 @@
 //   setPiece { square, piece } (piece like 'wP' or 'bK', the tracker format, or null for empty)
 //   setTurn 'w' or 'b' | toggleSpeak true or false | toggleWinBar true or false | toggleOthers true or false
 //   setArrows 'coloured' or 'plain' | toggleStronger true or false
-//   toggleReply true or false | setOppRating 400 to 2800 | setOthers [engine ids], at most 3 | setTheme 'dark' or 'light'
+//   togglePremove true or false | toggleReply true or false | setOppRating 400 to 2800 | setOthers [engine ids], at most 3 | setTheme 'dark' or 'light'
 //   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow, switchCamera have no payload
 // engines is the picker list: [{ id, name, hasLevels, note, license, source, state, loadText }]
 //   state 'loading' or 'failed' is shown on the row, note is the one line under the name
@@ -25,6 +25,7 @@
 //   the best move of the picked engine, also with othersOn false. Its arrow is a bit thicker and its tag says "stronger"
 //   replyOn true shows the likely reply of the other side, replies [{ after, uci, san }] are the guesses (after is the move
 //   of the user it answers, null when the other side is to move) and oppRating is the rating on the slider under the switch
+//   premoveOn true shows premove { uci, san }, a move he can enter while the other side is to move (null for none)
 //   suggestion.moves[i].explain  one or two sentences about the move, may arrive after the move itself
 // The camera picture and the marks on it:
 //   preview  the video element (or a canvas). It fills the screen, cut like object-fit cover.
@@ -35,14 +36,14 @@
 //   (more moves, drawn as thin white arrows) hold until the next ui.set that changes the position or the moves.
 import {
   formatScore, formatDelay, parseUci, squareToScreen, screenToSquare, fenToScreen, fenKey,
-  currentMoves, otherTags, otherArrows, shownMoves, likelyReply, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
+  currentMoves, otherTags, otherArrows, shownMoves, likelyReply, premoveOf, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
 } from './format.js';
 import { drawPiece } from './pieces.js';
-import { view, waitingText, replyText, loadingView, engineAbout, licenceGroups, licenceLine, myTurn } from './views.js';
+import { view, waitingText, replyText, premoveText, loadingView, engineAbout, licenceGroups, licenceLine, myTurn } from './views.js';
 import { MAX_OTHERS } from '../engine/registry.js';
 import { createSpeaker } from './speak.js';
 import { engineColour, rgbOf } from './engine-colours.js';
-import { homography, project, squareQuad, moveShapes, squareAt, arrowShape, arrowLanes, quadSize, OTHER_ARROW, STRONG_ARROW } from './overlay-math.js';
+import { homography, project, squareQuad, moveShapes, squareAt, arrowShape, arrowLanes, quadSize, OTHER_ARROW, STRONG_ARROW, NEXT_ARROW } from './overlay-math.js';
 
 // The one accent of the screen belongs to the best move. Another move in focus is white.
 // BOARD is the small drawn board. COLORS holds the dark screen in the order best move, second, third.
@@ -85,7 +86,7 @@ export function createUI(root) {
     lineTree: null, engines: [], settings: { engineId: null, level: 1 }, timings: null, cameraStatus: '', message: '',
     boardFound: false, squares: null, preview: null, corners: null, loading: null, offlineReady: false, gameOver: null, speak: false,
     reading: false, readProblem: null, theme: 'dark', turnGuessed: false, score: null, winBar: true, flash: null,
-    othersOn: false, othersPick: [], others: null, arrows: 'coloured', strongerOn: true, stronger: null, replyOn: false, replies: null, oppRating: 1200,
+    othersOn: false, othersPick: [], others: null, arrows: 'coloured', strongerOn: true, stronger: null, replyOn: false, replies: null, oppRating: 1200, premoveOn: false, premove: null,
   };
   let sheet = null, fixSquare = null, dragging = false, now = view(state), spoken = '', treeOpen = false;
   const speaker = createSpeaker();
@@ -165,7 +166,9 @@ export function createUI(root) {
   const stripSan = el('span', 'san'), stripWhy = el('span', 'why'), stripAgree = el('span', 'agree'), stripScore = el('span', 'score');
   const wait = el('span', 'ch-wait');
   // The likely reply, a second quiet line. Its room is kept while the switch is on, so a late guess moves nothing.
-  const stripNext = el('span', 'next');
+  // A premove shares that line.
+  const stripNext = el('span', 'next'), stripReply = el('span'), stripPre = el('b');
+  stripNext.append(stripReply, stripPre);
   strip.append(stripSan, stripWhy, wait, stripAgree, stripScore, stripNext);
   // What the other engines would play, one small tag each, right on top of the strip. The strip stays where it is.
   const others = el('div', 'ch-others');
@@ -282,6 +285,11 @@ export function createUI(root) {
     emit('setOppRating', v);
   });
   rating.append(el('span', '', 'Opponent rating'), ratingIn, ratingNo);
+  const preBtn = lever('Premove', 'ch-tool', () => {
+    const on = !state.premoveOn;
+    ui.set({ premoveOn: on });
+    emit('togglePremove', on);
+  });
   const themeBtn = lever('Light screen', 'ch-tool', () => {
     const theme = state.theme === 'light' ? 'dark' : 'light';
     ui.set({ theme });
@@ -292,7 +300,7 @@ export function createUI(root) {
   // only on a phone with more than one back camera. The second line says which one is in use.
   const camBtn = tool('Switch camera', '', () => emit('switchCamera'));
   camBtn.hidden = true;
-  settings.append(speakBtn, winBtn, othersBtn, ticks, look, strongBtn, replyBtn, rating, themeBtn,
+  settings.append(speakBtn, winBtn, othersBtn, ticks, look, strongBtn, replyBtn, rating, preBtn, themeBtn,
     tool('Flip board', 'Put the other colour at the bottom', () => emit('flip')),
     tool('Recalibrate', 'Find and learn the board again', () => emit('recalibrate')),
     tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), camBtn, cam, licences);
@@ -528,6 +536,19 @@ export function createUI(root) {
     if (edge) { trace(m.to, 4); dashed(); }
   }
 
+  // A premove: the outline of an arrow in the accent and a thin line around its target. Nothing is filled, so it reads as
+  // prepared and not as the move to play now.
+  function markPremove(uci, orientation) {
+    const m = moveShapes(H, uci, orientation, NEXT_ARROW);
+    if (!m || !m.arrow) return;
+    const line = (w) => {
+      octx.lineWidth = (w + 1.5) * unit; octx.strokeStyle = 'rgba(6, 10, 18, .45)'; octx.stroke();
+      octx.lineWidth = w * unit; octx.strokeStyle = rgba(MARK.accent, 1); octx.stroke();
+    };
+    trace(m.to, 4); line(1.5);
+    trace(m.arrow, 7); line(1.75);
+  }
+
   // The bad move: a soft red line around the board and a tint on the square he moved to. It is drawn with the marks,
   // so it stays on the board while the hand moves. When the bot has answered already only the line is left.
   const calm = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
@@ -605,6 +626,8 @@ export function createUI(root) {
     const others = beside ? () => { for (const l of lanesFor(own.uci, orientation)) if (!plain || l.strong) markOther(l); } : null;
     if (own) markMove(own.uci, orientation, own.best ? MARK.accent : own.colour || MARK.white, false, others);
     if (takes) markReply(next.uci, orientation, false);
+    const pre = asked.uci === undefined && !now.stale ? premoveOf(state) : null;
+    if (pre) markPremove(pre.uci, orientation);
   }
 
   // A tap on a square in the picture. A doubtful square opens the small picker.
@@ -707,6 +730,11 @@ export function createUI(root) {
       ctx.beginPath(); ctx.moveTo((line[0][0] + line[6][0]) / 2, (line[0][1] + line[6][1]) / 2); ctx.lineTo(line[3][0], line[3][1]);
       ctx.setLineDash([c * 0.12, c * 0.09]); ctx.lineWidth = Math.max(1, c * 0.05); ctx.strokeStyle = t.focus; ctx.stroke(); ctx.setLineDash([]);
     }
+    const pre = premoveOf(state), shape = pre && arrowPoints(pre.uci, state.orientation, c, 0.16, 0.36);
+    if (shape) {
+      ctx.beginPath(); shape.forEach(([x, y], n) => (n ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath();
+      ctx.lineWidth = Math.max(1, c * 0.045); ctx.strokeStyle = t.accent; ctx.stroke();
+    }
     if (state.phase === 'unsure') for (const name of state.squares || []) frameSquare(name, t, c, false);
     if (fixSquare) frameSquare(fixSquare, t, c, true);
   }
@@ -758,12 +786,13 @@ export function createUI(root) {
     if (!m && sheet === 'moves') openSheet(null);
   }
   function drawReply() {
-    const words = replyText(state);
-    show(stripNext, !!state.replyOn);
+    const words = replyText(state), room = !!state.replyOn || !!state.premoveOn;
+    show(stripNext, room);
     show(explainNext, !!state.replyOn && !treeOpen);
-    setText(stripNext, words);
+    setText(stripReply, words);
+    setText(stripPre, premoveText(state));
     setText(explainNext, words && words[0].toUpperCase() + words.slice(1));
-    setClass(strip, 'two', !!state.replyOn);
+    setClass(strip, 'two', room);
   }
 
   // The tags on the strip. A move that is the same as the best one gets a small tick in place of its name.
@@ -815,6 +844,7 @@ export function createUI(root) {
   }
   function drawRating() {
     setLever(replyBtn, !!state.replyOn);
+    setLever(preBtn, !!state.premoveOn);
     show(rating, !!state.replyOn);
     if (+ratingIn.value !== state.oppRating) ratingIn.value = String(state.oppRating);
     setText(ratingNo, String(state.oppRating));
@@ -1033,7 +1063,7 @@ export function createUI(root) {
       const position = has('fen', 'suggestion', 'orientation');
       const board = position || has('squares', 'phase', 'selectedUci');
       const othersIn = has('others', 'othersOn', 'arrows', 'stronger', 'strongerOn');
-      const replyIn = has('replies', 'replyOn');
+      const replyIn = has('replies', 'replyOn', 'premove', 'premoveOn') || (state.premoveOn && has('phase', 'turnGuessed'));
       const moves = othersIn || has('fen', 'suggestion', 'selectedUci', 'turn', 'orientation');
       const line = moves || has('lineTree');
       const eng = settingsIn || has('engines');
@@ -1049,7 +1079,7 @@ export function createUI(root) {
       const winIn = has('score', 'winBar', 'orientation');
       const flashIn = has('flash');
       const moved = has('fen');
-      const rateIn = has('replyOn', 'oppRating');
+      const rateIn = has('replyOn', 'oppRating', 'premoveOn');
       const ticksIn = has('othersOn', 'othersPick', 'arrows', 'strongerOn');
       Object.assign(state, patch, settingsIn ? { settings: { ...state.settings, ...patch.settings } } : null);
       if (board || moves) { asked.uci = undefined; asked.orientation = undefined; asked.others = null; }

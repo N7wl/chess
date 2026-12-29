@@ -82,6 +82,7 @@ export function quadSize(q) {
 export const MAIN_ARROW = { w: 0.055, hw: 0.17, hl: 0.36, tail: 0.3 };
 export const OTHER_ARROW = { w: 0.03, hw: 0.115, hl: 0.27, tail: 0.3 };      // the move of another engine, about half as thick
 export const STRONG_ARROW = { w: 0.04, hw: 0.14, hl: 0.31, tail: 0.3 };      // the same when it is clearly stronger
+export const NEXT_ARROW = { w: 0.075, hw: 0.2, hl: 0.36, tail: 0.3 };         // a premove. Only its outline is drawn, so it needs room inside
 export function arrowShape(x1, y1, x2, y2, size, out = new Float64Array(14), look = MAIN_ARROW) {
   const len = Math.hypot(x2 - x1, y2 - y1);
   if (!(len > 0)) return null;
@@ -93,14 +94,14 @@ export function arrowShape(x1, y1, x2, y2, size, out = new Float64Array(14), loo
 }
 
 // Everything the screen draws for one move: { from, to, arrow, size } in box pixels. Null without a move.
-export function moveShapes(H, uci, orientation) {
+export function moveShapes(H, uci, orientation, look = MAIN_ARROW) {
   const m = parseUci(uci);
   if (!m || !H) return null;
   const a = squareToScreen(m.from, orientation), b = squareToScreen(m.to, orientation);
   const from = squareQuad(H, a.sx, a.sy), to = squareQuad(H, b.sx, b.sy);
   const p = squareCentre(H, a.sx, a.sy), q = squareCentre(H, b.sx, b.sy);
   const size = (quadSize(from) + quadSize(to)) / 2;
-  return { from, to, arrow: arrowShape(p[0], p[1], q[0], q[1], size), size };
+  return { from, to, arrow: arrowShape(p[0], p[1], q[0], q[1], size, undefined, look), size };
 }
 
 // Where the arrows of the other engines run, so that no arrow hides another one. In squares from the top left of the

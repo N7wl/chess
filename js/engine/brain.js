@@ -19,6 +19,10 @@
 // as a player of that side's rating. The same answer orders the think-ahead, which would have asked the net about these
 // positions anyway, so with a human net picked it costs no extra work. Without the net, or for a very strong opponent,
 // it is Stockfish's best reply, read from the lines and the table that are there already. No search is made for it.
+//
+// The premove (setPremove, off by default) is a move the user can enter while the other side still thinks. The rule is in
+// core/premove.js and is fed from the table. A few short searches fill what the table does not have. They start when every
+// move of the other side has its first answer, and they go with the position.
 import { Chess } from '../core/chess.js';
 import { lookup as bookLookup } from './book.js';
 import { search as miniSearch } from './mini/index.js';
@@ -26,6 +30,7 @@ import { rankMoves } from './likely.js';
 import { quickSafe } from './safety.js';
 import { MAX_OTHERS } from './registry.js';
 import { isStronger } from '../core/stronger.js';
+import { judgePremove, expectedReply } from '../core/premove.js';
 
 /** Up to this rating the other side is imitated by the human net, above it plays Stockfish's best reply. */
 export const REPLY_NET_MAX = 2400;
@@ -66,7 +71,7 @@ const DEFAULTS = {
   replyNetMax: REPLY_NET_MAX,
 };
 const HELPERS = { book: bookLookup, mini: miniSearch, likely: rankMoves, quickSafe };
-const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, others: 45, reply: 44, extra: 41, second: 40, deep: 30, ahead: 10 };
+const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, others: 45, reply: 44, premove: 42, extra: 41, second: 40, deep: 30, ahead: 10 };
 /** Ids the brain knows by itself. Any other id is a net from netEngines or a UCI engine from proposers. */
 export const MODES = ['stockfish', 'balanced', 'agree', 'instant'];
 const INSTANT = 'instant';
@@ -210,7 +215,7 @@ const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c
 export function createBrain({ sfPool, netEngines, proposers, spares, now = () => performance.now(), options, helpers } = {}) {
   const opt = { ...DEFAULTS, ...options };
   const help = { ...HELPERS, ...helpers };
-  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set(), reply: new Set(), stronger: new Set() };
+  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set(), reply: new Set(), stronger: new Set(), premove: new Set() };
   const table = new Map(); // key -> entry
   const noMoves = new Set(); // keys where the game is over
   const tasks = new Set();
@@ -229,6 +234,8 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   let reply = null; // the rating of the other side while its likely reply is wanted, or null
   let replyRun = 0;
   let stronger = false; // is a clearly stronger move of Stockfish wanted
+  let premoveOn = false; // is a safe premove wanted
+  const premoveWork = { positions: 0, shown: 0, searches: 0, solves: 0 }; // what the switch costs, for the rigs
   let lookupMs = 0;
   let disposed = false;
 
@@ -721,6 +728,88 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     }
   }
 
+  // ---- a move the user can enter while the other side still thinks
+
+  /** Looks again after every pass of the think-ahead, until one is found. */
+  function premoveSoon(pos) {
+    if (!premoveOn || pos.myTurn || pos.premoveDone) return;
+    if (pos.premoveBusy) { pos.premoveAgain = true; return; }
+    pos.premoveBusy = true;
+    findPremove(pos).catch((e) => console.error(e)).then(() => {
+      pos.premoveBusy = false;
+      if (!pos.premoveAgain) return;
+      pos.premoveAgain = false;
+      premoveSoon(pos);
+    });
+  }
+
+  /** Emits 'premove' { fen, move } when there is something new to say, move null when there is none any more. */
+  function tellPremove(pos, move) {
+    if (move) pos.premoveDone = true;
+    if ((pos.premove?.uci ?? null) === (move?.uci ?? null)) return;
+    pos.premove = move;
+    if (move) premoveWork.shown++;
+    emit('premove', { fen: pos.fen, move });
+  }
+
+  async function findPremove(pos) {
+    const live = () => !disposed && cur === pos && premoveOn && !pos.myTurn;
+    const list = lists.get(pos.key);
+    if (!live() || !list?.length || !list.every((m) => isDone(m, 1))) return;
+    // The net was asked for the think-ahead already, this waits for that answer.
+    const id = orderer();
+    if (id && list.length > 1) await Promise.race([want(id, pos.fen, PRIO.table + 5), sleep(opt.policyWaitMs)]);
+    if (!live()) return;
+    if (!pos.premoveScores) { pos.premoveScores = new Map(); premoveWork.positions++; }
+    const pOf = new Map((policyOf(id, pos.key) ?? []).map((m) => [m.uci, m.p]));
+    const can = new Map(); // their move and mine -> legal or not
+    const legal = (m, uci) => {
+      const k = `${m.uci} ${uci}`;
+      if (!can.has(k)) can.set(k, new Chess(m.after).moves({ square: uci.slice(0, 2), verbose: true }).some((x) => x.to === uci.slice(2, 4)));
+      return can.get(k);
+    };
+    const scored = (m, e, uci) => {
+      const l = e.lines.find((x) => x.uci === uci && (x.cp != null || x.mate != null));
+      const own = pos.premoveScores.get(`${m.uci} ${uci}`);
+      return l && !(own?.asked > e.asked) ? { ...score(l), asked: e.asked, depth: e.depth } : own ?? null;
+    };
+    const look = () => list.map((m) => {
+      const base = { uci: m.uci, san: m.san, takes: m.san.includes('x'), ...(pOf.size && { p: pOf.get(m.uci) ?? 0 }) };
+      if (over(m)) return { ...base, over: true, best: m.san.endsWith('#') ? { mate: -1 } : { cp: 0 } };
+      const e = table.get(m.key);
+      if (!e) return base;
+      if (e.gen !== gen) pick(e);
+      return { ...base, best: e.best, asked: e.asked, depth: e.depth, answer: e.moves[0], can: (uci) => legal(m, uci), scoreOf: (uci) => scored(m, e, uci) };
+    });
+    const guess = expectedReply(look())?.reply;
+    if (!guess || guess.over) return tellPremove(pos, null);
+    const by = new Map(list.map((m) => [m.uci, m]));
+    // The answer is the picked engine's, so its word on that position is waited for too. It was asked already.
+    if (chooser()) await Promise.race([want(chooser(), by.get(guess.uci).after, PRIO.table + 4), sleep(opt.policyWaitMs)]);
+    if (!live()) return;
+    const task = createTask(pos.key); // goes with the position, unlike the entries of the table
+    let r = null;
+    for (const depth of [opt.tableDepth, opt.deepDepth]) {
+      const movetime = depth > opt.tableDepth ? opt.deepMs : opt.entryMs;
+      for (let round = 0; round < 5; round++) {
+        r = judgePremove({ replies: look(), depth });
+        if (!r?.ask || (depth < opt.deepDepth && r.ask.length === 1)) break; // a single open question goes to the deeper look at once
+        await Promise.all(r.ask.map(async ({ after, uci }) => {
+          const m = by.get(after);
+          if (!uci) { premoveWork.solves++; return solve(m.after, { depth, movetime, priority: PRIO.premove }); }
+          premoveWork.searches++;
+          const got = await task.search(m.after, { multipv: 1, depth, movetime, searchmoves: [uci], priority: PRIO.premove });
+          const l = got?.lines?.find((x) => x.uci === uci);
+          if (l) pos.premoveScores.set(`${after} ${uci}`, { ...score(l), asked: depth, depth: got.depth ?? depth });
+        }));
+        if (!live()) { task.cancel(); return; }
+      }
+      if (!r) break;
+    }
+    task.end();
+    tellPremove(pos, r?.move ? { uci: r.move.uci, san: r.move.san, ...score(r.move), after: r.after.uci, afterSan: r.after.san } : null);
+  }
+
   // ---- the Stockfish score of the position on the board, always from the user's side
 
   function tell(pos, s) {
@@ -906,7 +995,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         { depth: opt.quickDepth, priority: PRIO.table, movetime: opt.entryMs },
         { depth: opt.tableDepth, priority: PRIO.second, movetime: opt.entryMs },
         { depth: opt.deepDepth, priority: PRIO.deep, movetime: opt.deepMs },
-      ], { report: true, afterFirst: () => scorePosition(pos, live), afterPass: () => replySoon(pos) });
+      ], { report: true, afterFirst: () => scorePosition(pos, live), afterPass: () => { replySoon(pos); premoveSoon(pos); } });
     }
 
     const ch = chooser();
@@ -967,7 +1056,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     refresh() {
       if (disposed) return;
       gen++;
-      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false, premoveBusy: false, premoveDone: false }; start(cur); }
     },
 
     setSettings(next) {
@@ -986,7 +1075,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         l.pending.clear();
       }
       gen++; // the Stockfish lines stay, only the choice from them changes
-      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false, premoveBusy: false, premoveDone: false }; start(cur); }
     },
 
     /**
@@ -1034,6 +1123,16 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       if (cur.replies?.size) emit('reply', { fen: cur.fen, list: [] });
       cur.replies = cur.replyKey = null;
     },
+
+    /** Is a safe premove wanted (event 'premove') while the other side is to move? */
+    setPremove(on) {
+      if (!!on === premoveOn) return;
+      premoveOn = !!on;
+      if (!cur) return;
+      if (premoveOn) { cur.premoveDone = false; premoveSoon(cur); return; }
+      tellPremove(cur, null);
+    },
+    premoveWork: () => ({ ...premoveWork }),
 
     /** from is { fen, uci }, the position before and the one move that led here, when both are known. */
     setPosition(fen, { myColor, from } = {}) {
@@ -1110,6 +1209,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       listeners.others.clear();
       listeners.reply.clear();
       listeners.stronger.clear();
+      listeners.premove.clear();
     },
   };
 }

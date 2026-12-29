@@ -4,7 +4,7 @@
 //   full false  a short message above the strip with the move, or none when title is ''
 //   picture     'hero' there is no camera picture yet and the words stand alone on a clean page, otherwise 'camera' or ''
 //   stale true  the moves on the screen are from an older look, they are shown dimmed
-import { fenKey, isBlack, currentMoves, likelyReply } from './format.js';
+import { fenKey, isBlack, currentMoves, likelyReply, premoveOf } from './format.js';
 
 const BLOCKED = /denied|blocked/i, BROKEN = /error|fail|missing/i, OFF = /^$|off|stop|idle/i, STARTING = /start|ask|wait/i;
 
@@ -103,7 +103,14 @@ export function waitingText(state) {
 export function replyText(state) {
   const r = likelyReply(state);
   if (!r) return '';
+  if (premoveOf(state)) return `likely ${r.san}`;      // the two share one line
   return r.after ? `likely reply ${r.san}` : `they will likely play ${r.san}`;
+}
+
+// The words for a move that he can enter now. Empty most of the time.
+export function premoveText(state) {
+  const p = premoveOf(state);
+  return p ? `premove ${p.san}` : '';
 }
 
 // loading: { done, total } in bytes or files, or { progress: 0..1 }, plus { error: true } when it failed.
