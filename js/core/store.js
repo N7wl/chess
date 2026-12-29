@@ -27,6 +27,8 @@ export const SCHEMA = {
   winBar: { v: 1, def: () => true, ok: (x) => typeof x === 'boolean' },         // the thin bar that shows who is winning
   others: { v: 1, def: () => false, ok: (x) => typeof x === 'boolean' },        // show what other engines would play too
   otherEngines: { v: 1, def: () => null, ok: (x) => x === null || (Array.isArray(x) && x.length <= 3 && x.every(isId)) },   // the ticked ones, null for the default
+  reply: { v: 1, def: () => false, ok: (x) => typeof x === 'boolean' },         // show the likely reply of the other side
+  oppRating: { v: 1, def: () => 1200, ok: (x) => Number.isInteger(x) && x >= 400 && x <= 2800 },   // how strong the other side is, for that guess
   theme: { v: 1, def: () => 'dark', ok: (x) => x === 'dark' || x === 'light' },
   cameraUsed: { v: 1, def: () => false, ok: (x) => typeof x === 'boolean' },   // the camera ran here before, so it may start by itself
   camera: { v: 1, def: () => null, ok: (x) => x === null || isId(x) },          // the back camera the user switched to, by device id

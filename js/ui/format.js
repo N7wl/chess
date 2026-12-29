@@ -82,6 +82,14 @@ export function shownMoves(state) {
   return other ? [...moves, other] : moves;
 }
 
+// The likely reply of the other side to the move in focus, or the move it will most likely play now when it is to move.
+// { after, uci, san } or null while the switch is off or nothing is known.
+export function likelyReply(state) {
+  if (!state.replyOn || !state.replies || !state.fen) return null;
+  const moves = shownMoves(state), focus = moves.find((m) => m.uci === state.selectedUci) || moves[0];
+  return state.replies.find((r) => (focus ? r.after === focus.uci : !r.after)) || null;
+}
+
 // Arrow outline as 7 points. Tail starts a little off the from-square centre, tip is at the to-square centre.
 // cell is the square size in pixels, width the shaft width and tail the gap at the start, both as a part of a square.
 export function arrowPoints(uci, orientation, cell, width = 0.2, tail = 0.25) {
@@ -107,7 +115,7 @@ export function levelText(level) {
   return 'strongest';
 }
 
-const STEPS = [['camera', 'Camera'], ['grab', 'Take picture'], ['diff', 'Compare squares'], ['decide', 'Read the bot move'], ['lookup', 'Look up my move'], ['draw', 'Draw'], ['total', 'Total']];
+const STEPS = [['camera', 'Camera'], ['grab', 'Take picture'], ['diff', 'Compare squares'], ['decide', 'Read their move'], ['lookup', 'Look up my move'], ['draw', 'Draw'], ['total', 'Total']];
 export function timingRows(t) {
   return t ? STEPS.filter(([k]) => Number.isFinite(t[k])).map(([k, n]) => [n, formatMs(t[k])]) : [];
 }

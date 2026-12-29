@@ -11,12 +11,21 @@
 //
 // Other engines (setOthers, off by default) say what they would play in the position on the board. They are asked
 // after the picked engine has its answer, never before, and they never touch the table or the shown moves.
+//
+// The likely reply (setReply, off by default) is the move the other side will most likely play. The human net is asked
+// as a player of that side's rating. The same answer orders the think-ahead, which would have asked the net about these
+// positions anyway, so with a human net picked it costs no extra work. Without the net, or for a very strong opponent,
+// it is Stockfish's best reply, read from the lines and the table that are there already. No search is made for it.
 import { Chess } from '../core/chess.js';
 import { lookup as bookLookup } from './book.js';
 import { search as miniSearch } from './mini/index.js';
 import { rankMoves } from './likely.js';
 import { quickSafe } from './safety.js';
 import { MAX_OTHERS } from './registry.js';
+
+/** Up to this rating the other side is imitated by the human net, above it plays Stockfish's best reply. */
+export const REPLY_NET_MAX = 2400;
+const BOT = '#bot'; // the human net asked as the other side, a lane of its own next to the net's own one
 
 // Depths are tuned for two single-thread workers on a phone (about 100 to 200 thousand nodes a second each).
 const DEFAULTS = {
@@ -50,9 +59,10 @@ const DEFAULTS = {
   aheadHuman: 4,
   lineReplies: 4,
   maxEntries: 4000,
+  replyNetMax: REPLY_NET_MAX,
 };
 const HELPERS = { book: bookLookup, mini: miniSearch, likely: rankMoves, quickSafe };
-const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, others: 45, extra: 41, second: 40, deep: 30, ahead: 10 };
+const PRIO = { now: 100, refine: 80, lines: 70, table: 60, score: 50, others: 45, reply: 44, extra: 41, second: 40, deep: 30, ahead: 10 };
 /** Ids the brain knows by itself. Any other id is a net from netEngines or a UCI engine from proposers. */
 export const MODES = ['stockfish', 'balanced', 'agree', 'instant'];
 const INSTANT = 'instant';
@@ -196,7 +206,7 @@ const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c
 export function createBrain({ sfPool, netEngines, proposers, spares, now = () => performance.now(), options, helpers } = {}) {
   const opt = { ...DEFAULTS, ...options };
   const help = { ...HELPERS, ...helpers };
-  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set() };
+  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set(), reply: new Set() };
   const table = new Map(); // key -> entry
   const noMoves = new Set(); // keys where the game is over
   const tasks = new Set();
@@ -212,6 +222,8 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   let refreshStats = null;
   let others = []; // ids of the other engines that are asked too
   let othersRun = 0;
+  let reply = null; // the rating of the other side while its likely reply is wanted, or null
+  let replyRun = 0;
   let lookupMs = 0;
   let disposed = false;
 
@@ -244,13 +256,16 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   };
   const spare = (id) => collection(spares).find(([k]) => k === id)?.[1] ?? null;
   /** Anything that can rank moves: a net, a UCI engine or the tiny engine. */
-  const provider = (id) => (id === INSTANT ? mini || null : net(id) ?? collection(proposers).find(([k]) => k === id)?.[1] ?? spare(id));
+  const imitator = () => (reply != null && reply <= opt.replyNetMax ? net(guide()) ?? spare('maia') : null);
+  const provider = (id) => (id === BOT ? imitator() : id === INSTANT ? mini || null : net(id) ?? collection(proposers).find(([k]) => k === id)?.[1] ?? spare(id));
 
   /** The net that gives humanP and the order of the bot's moves. */
   function guide() {
     const all = nets();
     return (all.find(([k]) => k === settings.engineId) ?? all.find(([k]) => k === 'maia') ?? all[0])?.[0] ?? null;
   }
+  /** Who orders the moves of the other side. The guide, or the same net playing at the rating that was set. */
+  const orderer = () => (imitator() ? BOT : guide());
   function mode() {
     const id = settings.engineId;
     if (id === 'stockfish') return 'stockfish';
@@ -294,6 +309,15 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     return item.promise;
   }
 
+  /** Two lanes can share one net: its own and the one of the other side. The most urgent question goes first. */
+  function urgent(engine, l) {
+    if (reply == null) return l;
+    const top = (x) => Math.max(...[...x.pending.values()].map((q) => q.priority));
+    let best = l;
+    for (const x of lanes.values()) if (x !== l && x.pending.size && provider(x.id) === engine && (!best.pending.size || top(x) > top(best))) best = x;
+    return best;
+  }
+
   // One batch at a time, so a new position never waits behind a long row of old ones.
   async function pumpNet(l) {
     const engine = provider(l.id);
@@ -303,6 +327,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     let out = [];
     try {
       await engine.ready;
+      l = urgent(engine, l);
       const waiting = [...l.pending.values()].sort((a, b) => b.priority - a.priority);
       const size = Math.max(1, Math.min(opt.policyBatch, Math.floor(opt.netSliceMs / (netMs.get(engine) ?? opt.netSliceMs / 2))));
       const first = waiting[0];
@@ -310,7 +335,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       if (batch.length) {
         const t = now();
         const deep = !!batch[0].deep;
-        out = await engine.policy(batch.map((x) => x.fen), { level: settings.level, deep, priority: batch[0].priority, waiting: waiting.length });
+        out = await engine.policy(batch.map((x) => x.fen), { level: settings.level, deep, priority: batch[0].priority, waiting: waiting.length, ...(l.id === BOT && { elo: reply, oppoElo: reply }) });
         if (!deep && out?.every((o) => o)) netMs.set(engine, Math.max(0.1, (now() - t) / batch.length));
       }
     } catch { /* without the net Stockfish decides alone */
@@ -346,6 +371,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   }
 
   function onPolicy(id, { key }) {
+    if (id === BOT) return; // about a position of the other side, guessReply() waits for it
     if (others.length && id !== chooser() && !net(id)) return; // only one of the other engines, askOthers() waits for it
     const entry = table.get(key);
     if (!entry) return;
@@ -532,6 +558,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     pick(entry);
     if (entry.moves.length) emit('suggestion', suggestion(entry.moves, stage, cur.t0));
     emit('score', { fen: cur.fen, ...entry.best });
+    replySoon(cur);
   }
 
   // ---- what the other engines would play in the position on the board
@@ -582,6 +609,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       pos.saidKey = key;
       pos.said = list;
       emit('others', { fen: pos.fen, list });
+      replySoon(pos); // their moves can be put in focus too
     };
     tell();
     let line = Promise.resolve(); // Stockfish checks one engine's moves at a time
@@ -601,6 +629,76 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       await line;
       if (live()) tell();
     }));
+  }
+
+  // ---- the likely reply of the other side
+
+  /** Asks for the guess once the work in hand is done. Many calls in a row make one. */
+  function replySoon(pos) {
+    if (reply == null || pos.replyDue) return;
+    pos.replyDue = true;
+    sleep(0).then(() => { pos.replyDue = false; return guessReply(pos); }).catch((e) => console.error(e));
+  }
+
+  /** The position after one of the user's moves, or null when the game ends there. */
+  function afterMove(pos, uci) {
+    pos.after ??= new Map();
+    if (!pos.after.has(uci)) {
+      const c = new Chess(pos.fen);
+      c.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
+      pos.after.set(uci, c.isGameOver() ? null : c.fen());
+    }
+    return pos.after.get(uci);
+  }
+
+  /** Stockfish's best move for the other side out of the think-ahead table, once every move there has an answer. */
+  function replyFromTable(fen) {
+    const list = lists.get(posKey(fen));
+    if (!list?.length || !list.every((m) => isDone(m, 1))) return null;
+    const worth = (m) => (m.san.endsWith('#') ? -Infinity : noMoves.has(m.key) ? 0 : scoreOf(table.get(m.key).best));
+    return list.reduce((a, b) => (worth(b) < worth(a) ? b : a)).uci;
+  }
+
+  /**
+   * Emits 'reply' { fen, list: [{ after, uci, san, p?, by }] }. after is the user's move it answers, or null when the
+   * other side is to move now. Runs behind the answer for the user and is dropped with the position.
+   */
+  async function guessReply(pos) {
+    const run = ++replyRun;
+    const live = () => !disposed && cur === pos && run === replyRun && reply != null;
+    if (!live()) return;
+    let items;
+    if (pos.myTurn) {
+      const entry = table.get(pos.key);
+      if (!entry || entry.asked < opt.fastDepth) return; // publish() comes back when the main answer is there
+      items = [...entry.moves, ...(pos.said ?? []).filter((o) => !entry.moves.some((m) => m.uci === o.uci))]
+        .map((m) => ({ after: m.uci, pv: m.pv }));
+    } else {
+      const line = pos.from && table.get(posKey(pos.from.fen))?.lines.find((l) => l.uci === pos.from.uci);
+      items = [{ after: null, pv: line?.pv }];
+    }
+    const found = new Map();
+    const tellReplies = () => {
+      const list = items.map((i) => found.get(i.after) ?? pos.replies?.get(i.after)).filter(Boolean);
+      const key = JSON.stringify(list);
+      if (key === (pos.replyKey ?? '[]')) return;
+      pos.replyKey = key;
+      pos.replies = new Map(list.map((x) => [x.after, x]));
+      emit('reply', { fen: pos.fen, list });
+    };
+    const ask = (fen, i) => want(BOT, fen, pos.myTurn ? PRIO.reply - (i ? 1 : 0) : PRIO.table + 5);
+    for (let i = 0; i < items.length; i++) {
+      const fen = items[i].after ? afterMove(pos, items[i].after) : pos.fen;
+      if (!fen) continue;
+      const pol = await ask(fen, i);
+      if (!live()) return;
+      const uci = pol?.[0]?.uci ?? items[i].pv?.[1] ?? replyFromTable(fen);
+      const san = uci && sanFor(fen, [uci]).get(uci);
+      if (san) found.set(items[i].after, { after: items[i].after, uci, san, ...(pol?.[0] && { p: pol[0].p }), by: pol?.[0] ? 'human' : 'stockfish' });
+      tellReplies();
+      // The first one is out. The rest go to the net together.
+      if (!i) for (const x of items.slice(1)) { const f = afterMove(pos, x.after); if (f) ask(f, 1); }
+    }
   }
 
   // ---- the Stockfish score of the position on the board, always from the user's side
@@ -676,7 +774,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
 
   /** Sort the bot's moves, most likely first. The net's order wins over the simple rules. */
   function order(fen, list) {
-    const pol = policyOf(guide(), posKey(fen));
+    const pol = policyOf(orderer(), posKey(fen));
     let from = pol;
     if (!from) { try { from = help.likely?.(fen); } catch { /* keep the order */ } }
     const p = new Map((from ?? []).map((m) => [m.uci, m.p]));
@@ -689,14 +787,16 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   const isDone = (m, depth) => over(m) || (table.get(m.key)?.asked ?? 0) >= depth;
 
   /** Answer the bot moves in fen. Stops as soon as `live` says so. passes: [{ depth, priority, movetime, limit }] */
-  async function thinkAhead(fen, live, passes, { report = false, human = Infinity, afterFirst = null } = {}) {
+  async function thinkAhead(fen, live, passes, { report = false, human = Infinity, afterFirst = null, afterPass = null } = {}) {
     const t0 = now();
     const list = [...movesOf(fen)];
-    const id = guide(); // orders the bot's moves
+    const g = guide();
+    const id = orderer(); // orders the bot's moves
     const ch = chooser(); // orders the user's answers
     const base = passes[0].priority;
     const asked = want(id, fen, base + 5);
-    if (id && !policyOf(id, posKey(fen))) await Promise.race([asked, sleep(opt.orderWaitMs)]);
+    // A net that is there only for the likely reply is never waited for.
+    if (g && !policyOf(id, posKey(fen))) await Promise.race([asked, sleep(opt.orderWaitMs)]);
     if (!live()) return;
     let fromNet = order(fen, list);
     const reorder = () => { if (!fromNet && policyOf(id, posKey(fen))) fromNet = order(fen, list); };
@@ -712,7 +812,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         if (coverage === 1) first ??= now() - t0;
         emit('stats', {
           fen, covered, total, coverage, good: count(opt.tableDepth), deep: count(opt.deepDepth),
-          human: list.filter((m) => over(m) || policyOf(ch ?? id, m.key)).length, engine: ch ?? 'stockfish',
+          human: list.filter((m) => over(m) || policyOf(ch ?? g, m.key)).length, engine: ch ?? 'stockfish',
           tableSize: table.size, thinkMs: now() - t0, coveredMs: first, lookupMs,
         });
       };
@@ -722,9 +822,9 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     const askNet = () => list.slice(0, human).forEach((m, i) => {
       if (over(m)) return;
       want(ch, m.after, base - (i + 1) / 1000);
-      if (id && id !== ch) want(id, m.after, base - 1 - (i + 1) / 1000);
+      if (g && g !== ch) want(g, m.after, base - 1 - (i + 1) / 1000);
     });
-    if (ch) asked.then(() => { if (live()) { reorder(); askNet(); } });
+    if (ch) (g ? asked : Promise.resolve()).then(() => { if (live()) { reorder(); askNet(); } });
     for (const { depth, priority, movetime, limit = Infinity } of passes) {
       const taken = new Set();
       const worker = async () => {
@@ -740,6 +840,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       await Promise.all(Array.from({ length: Math.max(1, sfPool.size || 1) }, worker));
       if (!live()) return;
       if (depth === passes[0].depth) afterFirst?.();
+      afterPass?.();
     }
   }
 
@@ -779,11 +880,12 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     }
 
     if (!pos.myTurn) {
+      replySoon(pos);
       return thinkAhead(pos.fen, live, [
         { depth: opt.quickDepth, priority: PRIO.table, movetime: opt.entryMs },
         { depth: opt.tableDepth, priority: PRIO.second, movetime: opt.entryMs },
         { depth: opt.deepDepth, priority: PRIO.deep, movetime: opt.deepMs },
-      ], { report: true, afterFirst: () => scorePosition(pos, live) });
+      ], { report: true, afterFirst: () => scorePosition(pos, live), afterPass: () => replySoon(pos) });
     }
 
     const ch = chooser();
@@ -805,6 +907,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       if (quick) publish(quick, 'refined');
     }
     if (others.length) askOthers(pos);
+    replySoon(pos);
     const ahead = lookPast(pos, table.get(pos.key), live);
     const had = table.get(pos.key);
     const fine = await solve(pos.fen, { depth: opt.refineDepth, movetime: opt.refineMs, priority: PRIO.refine, direct: true });
@@ -828,6 +931,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         { depth: opt.quickDepth, priority: PRIO.ahead, movetime: opt.entryMs },
         { depth: opt.tableDepth, priority: PRIO.ahead - 1, movetime: opt.entryMs, limit: opt.aheadDeep },
       ], { human: opt.aheadHuman });
+      replySoon(pos);
     }
   }
 
@@ -842,7 +946,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     refresh() {
       if (disposed) return;
       gen++;
-      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false }; start(cur); }
     },
 
     setSettings(next) {
@@ -854,14 +958,14 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       }
       settings = merged;
       // Questions to an engine that no longer has a say are dropped.
-      const keep = new Set([chooser(), guide(), ...others.map(rankerOf)]);
+      const keep = new Set([chooser(), guide(), ...others.map(rankerOf), BOT]);
       for (const l of lanes.values()) {
         if (keep.has(l.id)) continue;
         for (const x of l.pending.values()) x.resolve(null);
         l.pending.clear();
       }
       gen++; // the Stockfish lines stay, only the choice from them changes
-      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null }; start(cur); }
+      if (cur) { cur = { ...cur, t0: now(), announce: true, saidKey: null, replyDue: false }; start(cur); }
     },
 
     /**
@@ -879,8 +983,26 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         if (cur) { cur.saidKey = null; emit('others', { fen: cur.fen, list: [] }); }
       }
     },
-    /** One of the other engines was loaded. */
-    refreshOthers() { if (cur && others.length) askOthers(cur); },
+    /** One of the other engines was loaded, or the net for the likely reply. */
+    refreshOthers() {
+      if (cur && others.length) askOthers(cur);
+      if (cur) replySoon(cur);
+    },
+
+    /** The rating of the other side when its likely reply is wanted (event 'reply'), null for not at all. */
+    setReply(rating) {
+      const next = Number.isFinite(rating) ? rating : null;
+      if (next === reply) return;
+      reply = next;
+      replyRun++;
+      const l = lanes.get(BOT);
+      lanes.delete(BOT);
+      for (const x of l?.pending.values() ?? []) x.resolve(null);
+      if (!cur) return;
+      if (next != null) { replySoon(cur); return; }
+      if (cur.replies?.size) emit('reply', { fen: cur.fen, list: [] });
+      cur.replies = cur.replyKey = null;
+    },
 
     /** from is { fen, uci }, the position before and the one move that led here, when both are known. */
     setPosition(fen, { myColor, from } = {}) {
@@ -890,7 +1012,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       const myTurn = key.split(' ')[1] === colour(myColor);
       const same = cur && cur.key === key && cur.myTurn === myTurn;
       if (!same) {
-        cur = { fen, key, myTurn, t0, score: from && !myTurn ? known(from.fen, from.uci)?.played ?? null : null };
+        cur = { fen, key, myTurn, t0, from, score: from && !myTurn ? known(from.fen, from.uci)?.played ?? null : null };
         refreshStats = null;
         if (!myTurn) coverage = undefined;
         start(cur);
@@ -925,7 +1047,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       const scored = known ? Promise.resolve(known)
         : task.search(fen, { multipv: 1, depth: opt.tableDepth, movetime: opt.entryMs, searchmoves: [uci], priority: PRIO.lines })
           .then((r) => r?.lines?.[0]);
-      await Promise.race([want(guide(), botFen, PRIO.now), sleep(opt.policyWaitMs)]);
+      await Promise.race([want(orderer(), botFen, PRIO.now), sleep(opt.policyWaitMs)]);
       const list = [...movesOf(botFen)];
       order(botFen, list);
       tree.replies = await Promise.all(list.slice(0, opt.lineReplies).map(async (r) => {
@@ -955,6 +1077,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       listeners.stats.clear();
       listeners.score.clear();
       listeners.others.clear();
+      listeners.reply.clear();
     },
   };
 }

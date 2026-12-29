@@ -226,13 +226,14 @@ export function createNetEngine(id, {
     ready: core.ready,
     get backend() { return core.backend; },
     /**
+     * elo (optional) is the rating of the player to imitate, in place of level. The net answers sensibly from 400 to 2800.
      * priorMoves (optional) are the UCI moves from the start position, either one list for all
      * fens or one list per fen. A fen may be one move further than the list.
      */
-    async policy(fens, { level = 0.5, oppoElo: oppo = oppoElo, priorMoves } = {}) {
+    async policy(fens, { level = 0.5, elo, oppoElo: oppo = oppoElo, priorMoves } = {}) {
       if (disposed) throw new Error('engine is disposed');
       if (!fens.length) return [];
-      return core.run(fens, { selfElo: eloForLevel(level), oppoElo: oppo, priorMoves });
+      return core.run(fens, { selfElo: Number.isFinite(elo) ? elo : eloForLevel(level), oppoElo: oppo, priorMoves });
     },
     /** Timings of the start-up backend test. */
     async benchmark() {

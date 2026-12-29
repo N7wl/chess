@@ -19,8 +19,8 @@
 // What the screen gets besides the position: boardFound, corners (camera pixels, on every frame they change, through
 // ui.setOverlay when the screen has it), reading, readProblem ('unknown-look', 'no-board', 'unclear'), squares
 // (doubtful squares), turnGuessed, score (the Stockfish score from the user's side), flash { fen, square } when the
-// user's own move was bad, others (what the other engines would play, only while that switch is on), and
-// suggestion.moves[i].reason and .explain.
+// user's own move was bad, others (what the other engines would play, only while that switch is on), replies
+// (the likely reply of the other side, only while its switch is on), and suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
 import { createFollower } from './vision/follow.js';
 import { createGameLine } from './core/game-line.js';
@@ -49,6 +49,7 @@ export function createController({
   let fen = null, orientation = null, phase = 'searching';
   let suggestion = null, selectedUci = null;
   let others = null;        // [{ id, uci, san, cp | mate, pv, reason?, explain? }] for the shown position, or null
+  let replies = null;       // [{ after, uci, san, p?, by }] for the shown position, or null. after null: the other side is to move
   let generation = 0;       // goes up when the shown position changes, so late answers can be dropped
   let running = false, disposed = false;
   const history = [], looks = [];
@@ -320,12 +321,13 @@ export function createController({
   function showPosition(newFen, newOrientation, played = null) {
     const prev = newFen === fen ? suggestion : null;   // the same position again: what is shown stays valid
     const side = orientation, had = fen;
-    const drop = others && (newFen !== fen || (newOrientation ?? side) !== side);
+    const other = newFen !== fen || (newOrientation ?? side) !== side;
+    const drop = { ...(others && other && { others: null }), ...(replies && other && { replies: null }) };
     const best = played?.mine ? brain.known?.(played.from.fen)?.best ?? null : null;
     fen = newFen;
     orientation = newOrientation ?? orientation ?? 'white';
     selectedUci = null;
-    if (drop) others = null;
+    if (other) others = replies = null;
     generation++;
     const t0 = now();
     suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w', from: played?.from }) ?? (prev?.fen === fen ? prev : null), prev);
@@ -336,7 +338,7 @@ export function createController({
     check = best ? { g: generation, t: t0, best, square: played.from.uci.slice(2, 4) } : null;
     const t1 = now();
     ui.set(status({
-      fen, orientation, turn: fen.split(' ')[1], score, ...(flashed && !played?.from && { flash: null }), ...(drop && { others: null }),
+      fen, orientation, turn: fen.split(' ')[1], score, ...(flashed && !played?.from && { flash: null }), ...drop,
       suggestion, selectedUci: null, lineTree: null, message: '',
     }));
     const t2 = now();
@@ -616,8 +618,8 @@ export function createController({
     phase = s.phase;
     if (s.fen && phase !== 'searching') showPosition(s.fen, s.orientation);
     else {
-      const drop = others && { others: null };
-      fen = null; suggestion = null; selectedUci = null; others = null; score = null; scoreNow = false; check = null; generation++;
+      const drop = { ...(others && { others: null }), ...(replies && { replies: null }) };
+      fen = null; suggestion = null; selectedUci = null; others = replies = null; score = null; scoreNow = false; check = null; generation++;
       if (s.orientation) orientation = s.orientation;
       ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '', ...drop }));
     }
@@ -728,6 +730,14 @@ export function createController({
     if (others) queueWords();
   });
 
+  // What the other side will most likely play. Comes after the moves, an empty list means it is not wanted any more.
+  brain.on('reply', (r) => {
+    if (disposed || !r || r.fen !== fen) return;      // about an older position
+    if (!r.list.length && !replies) return;
+    replies = r.list.length ? r.list : null;
+    ui.set({ replies });
+  });
+
   brain.on('score', (s) => {
     if (disposed || !s || s.fen !== fen) return;
     scoreNow = true;
@@ -785,7 +795,7 @@ export function createController({
     load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter, checks, skips, fallbacks }),
     /** What the marks on the camera picture are drawn from right now. */
     overlay: () => ({ corners: shownCorners, orientation, uci: phase !== 'searching' && inView ? (selectedUci ?? suggestion?.moves?.[0]?.uci ?? null) : null }),
-    state: () => ({ phase, fen, orientation, suggestion, others, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
+    state: () => ({ phase, fen, orientation, suggestion, others, replies, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
     dispose() { running = false; disposed = true; brain.dispose(); },
   };
 }

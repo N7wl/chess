@@ -25,7 +25,7 @@ import { createTracker } from './vision/tracker.js';
 import { createSecondReader, TRACKER_WITH_SECOND } from './vision/second-reader.js';
 import { createLearnedReader } from './vision/reader-ml-client.js';
 import * as finder from './vision/finder.js';
-import { createBrain } from './engine/brain.js';
+import { createBrain, REPLY_NET_MAX } from './engine/brain.js';
 import { createRegistry, loadExtra, pickerList, otherEngines, MAX_OTHERS, DEFAULT_ENGINE, EXTRA_PATH } from './engine/registry.js';
 import { createEngineLoader } from './engine/loader.js';
 import { reasonFor, explainMove, explainCompare } from './explain/index.js';
@@ -69,7 +69,7 @@ const secondReader = twoReaders ? createSecondReader({
   readA: (board) => (oneLook ??= createTracker()).readNow(board),
 }) : null;
 const hook = debug ? {
-  log: [], shown: [], others: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
+  log: [], shown: [], others: [], replies: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
   work: [], cam: { callbacks: 0, first: null, last: null },     // the cost of every frame, and how many pictures the camera handed over
   state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes }, second: secondReader ? { ...secondReader.stats(), reader: learned.info() } : null }),
   timings: () => ({ meter: meter.snapshot(), moves: controller?.timings() ?? [] }),
@@ -109,11 +109,12 @@ if (hook) {
     ...(realUi.setOverlay && { setOverlay(o) { realUi.setOverlay(o); if (o && 'corners' in o) noteOverlay(o.corners); } }),
     set(patch) {
       realUi.set(patch);
-      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick']) if (k in patch) hook.screen[k] = patch[k];
+      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick', 'replies', 'replyOn', 'oppRating']) if (k in patch) hook.screen[k] = patch[k];
       if ('corners' in patch && !realUi.setOverlay) noteOverlay(patch.corners);
       if ('preview' in patch) hook.screen.preview = !!patch.preview;
       for (const k of ['phase', 'reading', 'readProblem', 'boardFound', 'turnGuessed']) if (k in patch) { keep(hook.states, { at: now(), frame: hook.frame, [k]: patch[k] }); }
       if (patch.others) keep(hook.others, { at: now(), frame: hook.frame, ids: patch.others.map((o) => o.id), ucis: patch.others.map((o) => o.uci) });
+      if (patch.replies) keep(hook.replies, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, list: patch.replies });
       if ('fen' in patch || 'suggestion' in patch) {
         const s = patch.suggestion;
         keep(hook.shown, {
@@ -263,7 +264,21 @@ function setOthers(picked = loader.chosen ?? savedEngine ?? DEFAULT_ENGINE) {
   ui.set({ othersOn, othersPick: ids });
   const use = othersOn && othersReady ? ids : [];
   brain.setOthers(use);
-  return use;
+  return withNet(use);
+}
+
+// "Likely reply": what the other side will most likely play. The human net guesses it at the rating that was set. With
+// another engine picked the net is loaded for it the way one of the other engines is. Above REPLY_NET_MAX Stockfish's
+// best reply is used and no net is loaded. Nothing at all while the switch is off.
+// ?reply=1 switches it on for one visit, ?reply=1600 also sets the rating, for tests.
+const replyAsked = params.get('reply');
+let replyOn = replyAsked != null ? replyAsked !== '0' : store.get('reply');
+let oppRating = +replyAsked >= 400 ? +replyAsked : store.get('oppRating');
+const withNet = (ids) => (replyOn && othersReady && oppRating <= REPLY_NET_MAX && !ids.includes('maia') ? ['maia', ...ids] : ids);
+function setReply() {
+  ui.set({ replyOn, oppRating });
+  brain.setReply(replyOn ? oppRating : null);
+  loader.setOthers(setOthers());
 }
 
 function drawPicker() {
@@ -565,6 +580,8 @@ ui.on('setOthers', (ids) => {
   store.set('otherEngines', othersTicked);
   loader.setOthers(setOthers());
 });
+ui.on('toggleReply', (on) => { replyOn = !!on; store.set('reply', replyOn); setReply(); });
+ui.on('setOppRating', (n) => { if (store.set('oppRating', n)) { oppRating = n; setReply(); } });
 ui.on('setTheme', (theme) => store.set('theme', theme === 'light' ? 'light' : 'dark'));
 ui.on('pickEngine', pickEngine);
 ui.on('setLevel', (level) => {
@@ -575,6 +592,7 @@ ui.on('recalibrate', fresh);
 ui.on('switchCamera', switchCamera);
 ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme') });
 setOthers();
+if (replyOn) setReply(); else ui.set({ oppRating });
 drawPicker();
 if (hook) {
   hook.controller = controller;

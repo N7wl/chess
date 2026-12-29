@@ -59,12 +59,17 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 }
 .ch-over { position: absolute; inset: 0; z-index: 1; display: block; width: 100%; height: 100%; }
 
-/* who is winning, a thin bar at the left edge. It ends before the round corners of a phone. */
+/* who is winning, a thin bar at the left edge. The bottom part is his side in the colour of his pieces, the top part is
+   the other side, so the bigger part has the colour of the side that is better. It ends before the round corners of a phone. */
 .ch-win {
-  position: absolute; z-index: 1; left: calc(var(--left) + 4px); top: calc(var(--top) + 56px); bottom: calc(var(--bottom) + 80px); width: 4px;
-  border-radius: 2px; overflow: hidden; pointer-events: none; background: rgba(8, 12, 22, .72); box-shadow: 0 0 0 .5px rgba(255, 255, 255, .22);
+  position: absolute; z-index: 1; left: calc(var(--left) + 4px); top: calc(var(--top) + 56px); bottom: calc(var(--bottom) + 80px); width: 5px;
+  --light: rgba(238, 241, 247, .94); --dark: rgba(30, 37, 54, .94);
+  border-radius: 2px; overflow: hidden; pointer-events: none; background: var(--dark); box-shadow: 0 0 0 1px rgba(255, 255, 255, .34);
 }
-.ch-win i { display: block; height: 100%; background: rgba(236, 240, 247, .82); transform: scaleY(.5); transform-origin: bottom; transition: transform .45s ease-out !important; }
+.ch-win.black { background: var(--light); }
+.ch-win.black i { background: var(--dark); }
+.ch-win i { display: block; height: 100%; background: var(--light); transform: scaleY(.5); transform-origin: bottom; transition: transform .45s ease-out !important; }
+.ch-win.turned i { transition: none !important; }   /* the sides changed places, nobody got better */
 .stale .ch-win { opacity: .5; }
 @media (prefers-reduced-motion: reduce) { .ch-win i { transition: none !important; } }
 
@@ -123,6 +128,11 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 /* the one mark of the best move, a thin line in the accent at the edge of its part */
 .ch-move.best::before { top: 10px; bottom: 10px; }
 .ch-strip.best::before, .ch-move.best::before { content: ''; position: absolute; left: 7px; top: 13px; bottom: 13px; width: 3px; border-radius: 2px; background: var(--accent); }
+/* the likely reply of the other side, a second quiet line. Only there while its switch is on. */
+.ch-strip.two { flex-wrap: wrap; padding: 9px 14px 9px 18px; row-gap: 0; }
+.ch-strip .next { flex: 0 0 100%; min-height: 16px; font: 400 12px/16px var(--font); color: var(--soft); white-space: nowrap; }
+.stale .ch-strip .next { color: var(--quiet); }
+.ch-explain p.next { display: block; min-height: 20px; font-size: 13px; color: var(--quiet); }
 .ch-wait { display: none; flex: 1; font: 400 14px/22px var(--font); color: var(--soft); }
 .ch-strip.waiting .ch-wait { display: block; }
 .ch-strip.waiting .san, .ch-strip.waiting .why, .ch-strip.waiting .score, .ch-strip.waiting .agree { display: none; }
@@ -262,12 +272,14 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 .ch-licence { margin-top: 10px; font-size: 12px; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
 .ch-licence p + p { margin-top: 3px; }
 
-.ch-level { display: grid; grid-template-columns: auto 1fr auto; align-items: center; column-gap: 12px; padding: 0 16px 4px; font-size: 13px; line-height: 1; color: var(--soft); }
-.ch-level input { -webkit-appearance: none; appearance: none; width: 100%; min-width: 0; height: 40px; margin: 0; background: none; }
-.ch-level input::-webkit-slider-runnable-track { height: 2px; border-radius: 1px; background: var(--line-2); }
-.ch-level input::-moz-range-track { height: 2px; border-radius: 1px; background: var(--line-2); }
-.ch-level input::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin-top: -8px; border: 0; border-radius: 50%; background: var(--text); }
-.ch-level input::-moz-range-thumb { width: 18px; height: 18px; border: 0; border-radius: 50%; background: var(--text); }
+.ch-level, .ch-rating { display: grid; grid-template-columns: auto 1fr auto; align-items: center; column-gap: 12px; padding: 0 16px 4px; font-size: 13px; line-height: 1; color: var(--soft); }
+.ch-rating { padding-bottom: 8px; }
+.ch-rating b { min-width: 34px; font-weight: 500; font-variant-numeric: tabular-nums; text-align: right; color: var(--text); }
+:is(.ch-level, .ch-rating) input { -webkit-appearance: none; appearance: none; width: 100%; min-width: 0; height: 40px; margin: 0; background: none; }
+:is(.ch-level, .ch-rating) input::-webkit-slider-runnable-track { height: 2px; border-radius: 1px; background: var(--line-2); }
+:is(.ch-level, .ch-rating) input::-moz-range-track { height: 2px; border-radius: 1px; background: var(--line-2); }
+:is(.ch-level, .ch-rating) input::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin-top: -8px; border: 0; border-radius: 50%; background: var(--text); }
+:is(.ch-level, .ch-rating) input::-moz-range-thumb { width: 18px; height: 18px; border: 0; border-radius: 50%; background: var(--text); }
 
 .ch-times { font-size: 14px; line-height: 1.3; color: var(--soft); }
 .ch-times div { display: flex; justify-content: space-between; align-items: baseline; padding: 9px 16px; border-top: 1px solid var(--line); }

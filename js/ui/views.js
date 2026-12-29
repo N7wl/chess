@@ -4,7 +4,7 @@
 //   full false  a short message above the strip with the move, or none when title is ''
 //   picture     'hero' there is no camera picture yet and the words stand alone on a clean page, otherwise 'camera' or ''
 //   stale true  the moves on the screen are from an older look, they are shown dimmed
-import { fenKey, isBlack, currentMoves } from './format.js';
+import { fenKey, isBlack, currentMoves, likelyReply } from './format.js';
 
 const BLOCKED = /denied|blocked/i, BROKEN = /error|fail|missing/i, OFF = /^$|off|stop|idle/i, STARTING = /start|ask|wait/i;
 
@@ -34,8 +34,8 @@ export function view(state) {
 
   if (state.gameOver) {
     const r = state.gameOver.result;
-    return say(r === 'win' ? 'You won' : r === 'loss' ? 'The bot won' : r === 'draw' ? 'It is a draw' : 'Game over',
-      state.gameOver.reason || 'Start a new bot game on your laptop, then tap New game.', act('New game', 'reset'), { full: true, tone: 'good' });
+    return say(r === 'win' ? 'You won' : r === 'loss' ? 'Your opponent won' : r === 'draw' ? 'It is a draw' : 'Game over',
+      state.gameOver.reason || 'Start a new game on your laptop, then tap New game.', act('New game', 'reset'), { full: true, tone: 'good' });
   }
   if (cam === 'denied') {
     return say('The camera is blocked', 'Allow the camera for this page in your browser settings. Then tap Try again.',
@@ -96,7 +96,14 @@ export function myTurn(state) {
 // Text in the strip when there is no move to show.
 export function waitingText(state) {
   if (currentMoves(state).length || !state.fen) return '';
-  return myTurn(state) ? 'Finding your move' : 'Waiting for the bot';
+  return myTurn(state) ? 'Finding your move' : 'Waiting for their move';
+}
+
+// The quiet words about the likely reply, under the move or under the waiting words. Empty while there is none.
+export function replyText(state) {
+  const r = likelyReply(state);
+  if (!r) return '';
+  return r.after ? `likely reply ${r.san}` : `they will likely play ${r.san}`;
 }
 
 // loading: { done, total } in bytes or files, or { progress: 0..1 }, plus { error: true } when it failed.
