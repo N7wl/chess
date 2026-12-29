@@ -66,18 +66,45 @@ export function currentMoves(state) {
 }
 
 // The moves of the other engines as tags: { ...move, name, same }. same means it is the best move of the picked one.
-// None while the switch is off or while there is no move to compare with.
+// None while the switch is off or while there is no move to compare with. A clearly stronger move of Stockfish
+// (strong true) comes with the switch off too. It takes the place of Stockfish's own tag. There are never more than
+// MAX_OTHERS tags, so when Stockfish does not take part it stands in for one that agrees, or else for the last one.
 export function otherTags(state) {
-  const best = currentMoves(state)[0];
-  if (!state.othersOn || !state.others || !best) return [];
+  const best = currentMoves(state)[0], strong = strongerMove(state);
+  if (!best || !(strong || (state.othersOn && state.others))) return [];
   const names = new Map((state.engines || []).map((e) => [e.id, e.short || e.name]));
-  return state.others.filter((o) => o.id !== state.settings.engineId).slice(0, MAX_OTHERS)
-    .map((o) => ({ ...o, name: names.get(o.id) || o.id, same: o.uci === best.uci }));
+  const list = state.othersOn && state.others ? state.others.filter((o) => o.id !== state.settings.engineId).slice(0, MAX_OTHERS) : [];
+  if (strong) {
+    const own = list.findIndex((o) => o.id === strong.id);
+    if (own >= 0) list[own] = strong;
+    else {
+      if (list.length >= MAX_OTHERS) { const same = list.findLastIndex((o) => o.uci === best.uci); list.splice(same < 0 ? list.length - 1 : same, 1); }
+      list.unshift(strong);
+    }
+  }
+  return list.map((o) => ({ ...o, name: names.get(o.id) || o.id, same: o.uci === best.uci, strong: o === strong }));
+}
+// Stockfish's move while it is clearly better than the marked one, or null.
+export function strongerMove(state) {
+  const s = state.strongerOn ? state.stronger : null, best = s && currentMoves(state)[0];
+  return best && s.uci !== best.uci && state.settings.engineId !== 'stockfish' ? s : null;
+}
+// What the tags put on the board: each move that differs from the best one once, with every engine that would play it.
+export function otherArrows(state) {
+  const out = new Map();
+  for (const t of otherTags(state)) {
+    if (t.same) continue;
+    const a = out.get(t.uci) || { uci: t.uci, ids: [], strong: false };
+    a.ids.push(t.id);
+    if (t.strong) a.strong = true;
+    out.set(t.uci, a);
+  }
+  return [...out.values()];
 }
 // The rows of the sheet: the moves, and the move of another engine when that one is in focus.
 export function shownMoves(state) {
   const moves = currentMoves(state), uci = state.selectedUci;
-  if (!uci || !state.others || moves.some((m) => m.uci === uci)) return moves;
+  if (!uci || moves.some((m) => m.uci === uci)) return moves;
   const other = otherTags(state).find((o) => o.uci === uci);
   return other ? [...moves, other] : moves;
 }

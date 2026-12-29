@@ -19,7 +19,8 @@
 // What the screen gets besides the position: boardFound, corners (camera pixels, on every frame they change, through
 // ui.setOverlay when the screen has it), reading, readProblem ('unknown-look', 'no-board', 'unclear'), squares
 // (doubtful squares), turnGuessed, score (the Stockfish score from the user's side), flash { fen, square } when the
-// user's own move was bad, others (what the other engines would play, only while that switch is on), replies
+// user's own move was bad, others (what the other engines would play, only while that switch is on), stronger
+// (Stockfish's move when it is clearly better than the marked one, only while its switch is on), replies
 // (the likely reply of the other side, only while its switch is on), and suggestion.moves[i].reason and .explain.
 import { createWatcher as makeWatcher } from './vision/watcher.js';
 import { createFollower } from './vision/follow.js';
@@ -49,6 +50,7 @@ export function createController({
   let fen = null, orientation = null, phase = 'searching';
   let suggestion = null, selectedUci = null;
   let others = null;        // [{ id, uci, san, cp | mate, pv, reason?, explain? }] for the shown position, or null
+  let stronger = null;      // { id, uci, san, cp | mate, pv, reason?, explain? } for the shown position, or null
   let replies = null;       // [{ after, uci, san, p?, by }] for the shown position, or null. after null: the other side is to move
   let generation = 0;       // goes up when the shown position changes, so late answers can be dropped
   let running = false, disposed = false;
@@ -284,7 +286,8 @@ export function createController({
       if (g !== generation || !s?.moves?.length) return;
       const f = s.fen ?? fen, best = s.moves[0];
       const i = s.moves.findIndex((m, k) => !words.has(wordKey(f, m, k ? best : null)));
-      const other = i < 0 ? others?.find((o) => !s.moves.some((m) => m.uci === o.uci) && !words.has(wordKey(f, o, best))) : null;
+      const more = i < 0 && stronger ? [...(others ?? []), stronger] : others;
+      const other = i < 0 ? more?.find((o) => !s.moves.some((m) => m.uci === o.uci) && !words.has(wordKey(f, o, best))) : null;
       if (i < 0 && !other) return;
       const m = other ?? s.moves[i];
       let lastMove = null;
@@ -292,8 +295,10 @@ export function createController({
       if (words.size > 400) words.clear();
       words.set(wordKey(f, m, i ? best : null), makeWords(f, m, i ? best : null, s.moves, lastMove));
       if (other) {
-        const o = dressOthers(others);
+        const o = others && dressOthers(others);
         if (o !== others) { others = o; ui.set({ others }); }
+        const [b] = stronger ? dressOthers([stronger]) : [null];
+        if (b !== stronger) { stronger = b; ui.set({ stronger }); }
         later(step);
         return;
       }
@@ -322,12 +327,12 @@ export function createController({
     const prev = newFen === fen ? suggestion : null;   // the same position again: what is shown stays valid
     const side = orientation, had = fen;
     const other = newFen !== fen || (newOrientation ?? side) !== side;
-    const drop = { ...(others && other && { others: null }), ...(replies && other && { replies: null }) };
+    const drop = { ...(others && other && { others: null }), ...(stronger && other && { stronger: null }), ...(replies && other && { replies: null }) };
     const best = played?.mine ? brain.known?.(played.from.fen)?.best ?? null : null;
     fen = newFen;
     orientation = newOrientation ?? orientation ?? 'white';
     selectedUci = null;
-    if (other) others = replies = null;
+    if (other) others = stronger = replies = null;
     generation++;
     const t0 = now();
     suggestion = dress(brain.setPosition(fen, { myColor: orientation === 'black' ? 'b' : 'w', from: played?.from }) ?? (prev?.fen === fen ? prev : null), prev);
@@ -618,8 +623,8 @@ export function createController({
     phase = s.phase;
     if (s.fen && phase !== 'searching') showPosition(s.fen, s.orientation);
     else {
-      const drop = { ...(others && { others: null }), ...(replies && { replies: null }) };
-      fen = null; suggestion = null; selectedUci = null; others = replies = null; score = null; scoreNow = false; check = null; generation++;
+      const drop = { ...(others && { others: null }), ...(stronger && { stronger: null }), ...(replies && { replies: null }) };
+      fen = null; suggestion = null; selectedUci = null; others = stronger = replies = null; score = null; scoreNow = false; check = null; generation++;
       if (s.orientation) orientation = s.orientation;
       ui.set(status({ fen: null, score: null, flash: null, suggestion: null, selectedUci: null, lineTree: null, message: '', ...drop }));
     }
@@ -730,6 +735,15 @@ export function createController({
     if (others) queueWords();
   });
 
+  // Stockfish's move while it is clearly better than the marked one. null when it no longer is, or when the switch went off.
+  brain.on('stronger', (s) => {
+    if (disposed || !s || s.fen !== fen) return;      // about an older position
+    if (!s.move && !stronger) return;
+    stronger = s.move ? dressOthers([s.move], stronger && [stronger])[0] : null;
+    ui.set({ stronger });
+    if (stronger) queueWords();
+  });
+
   // What the other side will most likely play. Comes after the moves, an empty list means it is not wanted any more.
   brain.on('reply', (r) => {
     if (disposed || !r || r.fen !== fen) return;      // about an older position
@@ -795,7 +809,7 @@ export function createController({
     load: () => ({ work, period, drops, steady: steadyRun >= steadyAfter, checks, skips, fallbacks }),
     /** What the marks on the camera picture are drawn from right now. */
     overlay: () => ({ corners: shownCorners, orientation, uci: phase !== 'searching' && inView ? (selectedUci ?? suggestion?.moves?.[0]?.uci ?? null) : null }),
-    state: () => ({ phase, fen, orientation, suggestion, others, replies, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
+    state: () => ({ phase, fen, orientation, suggestion, others, stronger, replies, selectedUci, settings: { ...current }, inView, reading, readProblem: problem, squares, turnGuessed, corners: cornersFull }),
     dispose() { running = false; disposed = true; brain.dispose(); },
   };
 }

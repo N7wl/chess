@@ -78,11 +78,15 @@ export function quadSize(q) {
 
 // A thin arrow from (x1, y1) to (x2, y2) as 7 points in a flat array. size is the square size on the screen.
 // The tail starts a little off the first point so the piece under it stays visible. Null for no length.
-export function arrowShape(x1, y1, x2, y2, size, out = new Float64Array(14)) {
+// look is the half width of the shaft and of the head, the length of the head and the gap at the tail, in squares.
+export const MAIN_ARROW = { w: 0.055, hw: 0.17, hl: 0.36, tail: 0.3 };
+export const OTHER_ARROW = { w: 0.03, hw: 0.115, hl: 0.27, tail: 0.3 };      // the move of another engine, about half as thick
+export const STRONG_ARROW = { w: 0.04, hw: 0.14, hl: 0.31, tail: 0.3 };      // the same when it is clearly stronger
+export function arrowShape(x1, y1, x2, y2, size, out = new Float64Array(14), look = MAIN_ARROW) {
   const len = Math.hypot(x2 - x1, y2 - y1);
   if (!(len > 0)) return null;
   const ux = (x2 - x1) / len, uy = (y2 - y1) / len;
-  const w = size * 0.055, hw = size * 0.17, hl = Math.min(size * 0.36, len * 0.6), t = Math.min(size * 0.3, len - hl);
+  const w = size * look.w, hw = size * look.hw, hl = Math.min(size * look.hl, len * 0.6), t = Math.min(size * look.tail, len - hl);
   const p = (k, d, s) => { out[k * 2] = x1 + ux * d - uy * s; out[k * 2 + 1] = y1 + uy * d + ux * s; };
   p(0, t, w); p(1, len - hl, w); p(2, len - hl, hw); p(3, len, 0); p(4, len - hl, -hw); p(5, len - hl, -w); p(6, t, -w);
   return out;
@@ -97,6 +101,42 @@ export function moveShapes(H, uci, orientation) {
   const p = squareCentre(H, a.sx, a.sy), q = squareCentre(H, b.sx, b.sy);
   const size = (quadSize(from) + quadSize(to)) / 2;
   return { from, to, arrow: arrowShape(p[0], p[1], q[0], q[1], size), size };
+}
+
+// Where the arrows of the other engines run, so that no arrow hides another one. In squares from the top left of the
+// board as it is seen, so this is worked out once per answer and not per camera frame.
+// main is the marked move, ucis the other ones. Returns [{ uci, x1, y1, x2, y2, sx, sy, alone }], sx and sy are the target.
+//   An arrow that would lie on the line of one before it moves sideways, by SIDE of a square.
+//   An arrow to a square that one before it points at from elsewhere stops a little short, by SHORT of a square.
+//   alone false: that target square is marked already.
+export const SIDE = 0.25, SHORT = 0.36;
+export function arrowLanes(main, ucis, orientation) {
+  const line = (uci) => {
+    const m = parseUci(uci);
+    if (!m) return null;
+    const a = squareToScreen(m.from, orientation), b = squareToScreen(m.to, orientation);
+    return { uci, x1: a.sx + 0.5, y1: a.sy + 0.5, x2: b.sx + 0.5, y2: b.sy + 0.5, sx: b.sx, sy: b.sy, alone: true };
+  };
+  const placed = [line(main)].filter(Boolean), out = [];
+  for (const uci of ucis) {
+    const l = line(uci);
+    if (!l) continue;
+    const len = Math.hypot(l.x2 - l.x1, l.y2 - l.y1), ux = (l.x2 - l.x1) / len, uy = (l.y2 - l.y1) / len;
+    const along = (x, y) => (x - l.x1) * ux + (y - l.y1) * uy, aside = (x, y) => (y - l.y1) * ux - (x - l.x1) * uy;
+    const taken = [];
+    for (const p of placed) {
+      const d1 = aside(p.x1, p.y1), d2 = aside(p.x2, p.y2), a = along(p.x1, p.y1), b = along(p.x2, p.y2);
+      if (Math.abs(d1) < 0.6 && Math.abs(d2) < 0.6 && Math.min(len, Math.max(a, b)) - Math.max(0, Math.min(a, b)) > 0.1) taken.push((d1 + d2) / 2);
+      else if (p.sx === l.sx && p.sy === l.sy) l.short = true;
+      if (p.sx === l.sx && p.sy === l.sy) l.alone = false;
+    }
+    const s = [0, SIDE, -SIDE, 2 * SIDE, -2 * SIDE].find((v) => taken.every((d) => Math.abs(v - d) > SIDE * 0.9)) ?? 0;
+    l.x1 -= uy * s; l.y1 += ux * s; l.x2 -= uy * s; l.y2 += ux * s;
+    if (l.short) { l.x2 -= ux * SHORT; l.y2 -= uy * SHORT; }
+    placed.push(l);
+    out.push(l);
+  }
+  return out;
 }
 
 // The square under a screen point, like 'e4', or null when the point is off the board.

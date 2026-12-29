@@ -5,6 +5,7 @@
 //   pickEngine id | setLevel 0..1 | selectMove uci or null | tapSquare 'e4'
 //   setPiece { square, piece } (piece like 'wP' or 'bK', the tracker format, or null for empty)
 //   setTurn 'w' or 'b' | toggleSpeak true or false | toggleWinBar true or false | toggleOthers true or false
+//   setArrows 'coloured' or 'plain' | toggleStronger true or false
 //   toggleReply true or false | setOppRating 400 to 2800 | setOthers [engine ids], at most 3 | setTheme 'dark' or 'light'
 //   startCamera, recalibrate, findBoard, flip, reset, openSpeedTest, retryLoad, readNow, switchCamera have no payload
 // engines is the picker list: [{ id, name, hasLevels, note, license, source, state, loadText }]
@@ -18,6 +19,10 @@
 //   flash { fen, square } a short red flash on the board in the picture, the move to that square was bad. null ends it
 //   othersOn true shows what other engines would play, others [{ id, uci, san, cp | mate, reason, explain }] are their
 //   moves (null for none yet) and othersPick are the ids that take part. engines[i].short is the name on a tag
+//   arrows 'coloured' draws each of those moves as a thin arrow in the colour of its engine, with a dot in the same colour on
+//   its tag. 'plain' is the thin white outline
+//   strongerOn true shows stronger { id, uci, san, cp | mate, reason, explain }, Stockfish's move while it is clearly better than
+//   the best move of the picked engine, also with othersOn false. Its arrow is a bit thicker and its tag says "stronger"
 //   replyOn true shows the likely reply of the other side, replies [{ after, uci, san }] are the guesses (after is the move
 //   of the user it answers, null when the other side is to move) and oppRating is the rating on the slider under the switch
 //   suggestion.moves[i].explain  one or two sentences about the move, may arrive after the move itself
@@ -30,13 +35,14 @@
 //   (more moves, drawn as thin white arrows) hold until the next ui.set that changes the position or the moves.
 import {
   formatScore, formatDelay, parseUci, squareToScreen, screenToSquare, fenToScreen, fenKey,
-  currentMoves, otherTags, shownMoves, likelyReply, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
+  currentMoves, otherTags, otherArrows, shownMoves, likelyReply, arrowPoints, levelText, winShare, flashAlpha, FLASH_MS, timingRows, isBlack,
 } from './format.js';
 import { drawPiece } from './pieces.js';
 import { view, waitingText, replyText, loadingView, engineAbout, licenceGroups, licenceLine, myTurn } from './views.js';
 import { MAX_OTHERS } from '../engine/registry.js';
 import { createSpeaker } from './speak.js';
-import { homography, squareQuad, moveShapes, squareAt } from './overlay-math.js';
+import { engineColour, rgbOf } from './engine-colours.js';
+import { homography, project, squareQuad, moveShapes, squareAt, arrowShape, arrowLanes, quadSize, OTHER_ARROW, STRONG_ARROW } from './overlay-math.js';
 
 // The one accent of the screen belongs to the best move. Another move in focus is white.
 // BOARD is the small drawn board. COLORS holds the dark screen in the order best move, second, third.
@@ -79,7 +85,7 @@ export function createUI(root) {
     lineTree: null, engines: [], settings: { engineId: null, level: 1 }, timings: null, cameraStatus: '', message: '',
     boardFound: false, squares: null, preview: null, corners: null, loading: null, offlineReady: false, gameOver: null, speak: false,
     reading: false, readProblem: null, theme: 'dark', turnGuessed: false, score: null, winBar: true, flash: null,
-    othersOn: false, othersPick: [], others: null, replyOn: false, replies: null, oppRating: 1200,
+    othersOn: false, othersPick: [], others: null, arrows: 'coloured', strongerOn: true, stronger: null, replyOn: false, replies: null, oppRating: 1200,
   };
   let sheet = null, fixSquare = null, dragging = false, now = view(state), spoken = '', treeOpen = false;
   const speaker = createSpeaker();
@@ -166,10 +172,10 @@ export function createUI(root) {
   others.setAttribute('role', 'group');
   others.setAttribute('aria-label', 'Other engines');
   const tags = Array.from({ length: MAX_OTHERS }, (_, i) => {
-    const b = button('', 'ch-tag', () => tapTag(i)), name = el('span'), san = el('b');
-    b.append(name, san);
+    const b = button('', 'ch-tag', () => tapTag(i)), dot = el('i'), name = el('span'), san = el('b'), more = el('em');
+    b.append(dot, name, san, more);
     others.append(b);
-    return { b, name, san };
+    return { b, dot, name, san, more };
   });
   panel.append(note, offline, others, strip);
 
@@ -242,6 +248,24 @@ export function createUI(root) {
   const ticks = el('div', 'ch-ticks');
   ticks.setAttribute('role', 'group');
   ticks.setAttribute('aria-label', 'Which engines, at most 3');
+  // How their moves look on the board, two small words under the chips.
+  const look = el('div', 'ch-look');
+  look.setAttribute('role', 'group');
+  look.setAttribute('aria-label', 'Arrows');
+  const looks = [['coloured', 'Coloured'], ['plain', 'Plain']].map(([id, label]) => {
+    const b = button(label, 'ch-tick', () => {
+      if (state.arrows === id) return;
+      ui.set({ arrows: id });
+      emit('setArrows', id);
+    });
+    return { id, b };
+  });
+  look.append(el('span', '', 'Arrows'), ...looks.map((l) => l.b));
+  const strongBtn = lever('Stronger move', 'ch-tool', () => {
+    const on = !state.strongerOn;
+    ui.set({ strongerOn: on });
+    emit('toggleStronger', on);
+  });
   const replyBtn = lever('Likely reply', 'ch-tool', () => {
     const on = !state.replyOn;
     ui.set({ replyOn: on });
@@ -268,7 +292,7 @@ export function createUI(root) {
   // only on a phone with more than one back camera. The second line says which one is in use.
   const camBtn = tool('Switch camera', '', () => emit('switchCamera'));
   camBtn.hidden = true;
-  settings.append(speakBtn, winBtn, othersBtn, ticks, replyBtn, rating, themeBtn,
+  settings.append(speakBtn, winBtn, othersBtn, ticks, look, strongBtn, replyBtn, rating, themeBtn,
     tool('Flip board', 'Put the other colour at the bottom', () => emit('flip')),
     tool('Recalibrate', 'Find and learn the board again', () => emit('recalibrate')),
     tool('Reset', 'Forget this game and wait for a new one', () => emit('reset')), camBtn, cam, licences);
@@ -433,17 +457,40 @@ export function createUI(root) {
     if (fill) { octx.fillStyle = rgba(c, fill); octx.fill(); }
     outline(rgba(c, 1));
   }
-  function markMove(uci, orientation, c, thin) {
+  // between draws what lies on the two squares but under the arrow.
+  function markMove(uci, orientation, c, thin, between) {
     const m = moveShapes(H, uci, orientation);
     if (!m) return;
     if (!thin) {
       trace(m.from, 4); octx.fillStyle = rgba(c, 0.3); octx.fill(); outline(rgba(c, 1));
       trace(m.to, 4); octx.fillStyle = rgba(c, 0.55); octx.fill(); outline(rgba(c, 1));
     }
+    if (between) between();
     if (!m.arrow) return;
     trace(m.arrow, 7);
     octx.lineWidth = 2 * unit; octx.strokeStyle = MARK.edge; octx.stroke();
     octx.fillStyle = rgba(c, thin ? 0.8 : 1); octx.fill();
+  }
+
+  // The move of another engine as an arrow in the colour of that engine, thin and a little see-through, with a light tint
+  // on its target. When two engines play the same move the one arrow has both colours, one after the other.
+  const ends = [0, 0, 0, 0], shaft = new Float64Array(14);
+  function markOther(l) {
+    project(H, l.x1 / 8, l.y1 / 8, ends, 0);
+    project(H, l.x2 / 8, l.y2 / 8, ends, 2);
+    squareQuad(H, l.sx, l.sy, sq);
+    const c = l.colours, a = l.strong ? 1 : 0.86;
+    if (l.alone) { trace(sq, 4); octx.fillStyle = rgba(c[0], l.strong ? 0.42 : 0.3); octx.fill(); }
+    const pts = arrowShape(ends[0], ends[1], ends[2], ends[3], quadSize(sq), shaft, l.strong ? STRONG_ARROW : OTHER_ARROW);
+    if (!pts) return;
+    let paint = rgba(c[0], a);
+    if (c.length > 1) {
+      paint = octx.createLinearGradient((pts[0] + pts[12]) / 2, (pts[1] + pts[13]) / 2, ends[2], ends[3]);
+      c.forEach((x, i) => { paint.addColorStop(i / c.length, rgba(x, a)); paint.addColorStop((i + 1) / c.length, rgba(x, a)); });
+    }
+    trace(pts, 7);
+    octx.lineWidth = 1.5 * unit; octx.strokeStyle = MARK.edge; octx.stroke();
+    octx.fillStyle = paint; octx.fill();
   }
 
   // The move of another engine, much weaker than the main mark: a fine white line around its two squares and one between.
@@ -514,7 +561,7 @@ export function createUI(root) {
   function markedMove() {
     if (now.full || now.stale || !state.fen) return null;
     const moves = shownMoves(state), k = focusIndex(moves);
-    return moves[k] ? { uci: moves[k].uci, best: k === 0 } : null;
+    return moves[k] ? { uci: moves[k].uci, best: k === 0, colour: k && colourOf(moves[k].uci) } : null;
   }
 
   function drawOverlay() {
@@ -549,12 +596,14 @@ export function createUI(root) {
     if (asked.others) for (const uci of asked.others) markMove(uci, orientation, MARK.white, true);
     const own = asked.uci === undefined ? markedMove() : asked.uci ? { uci: asked.uci, best: true } : null;
     // the other engines first, so the main mark lies on top. While one of their moves is in focus it stands alone.
-    if (state.others && own && own.best && asked.uci === undefined) for (const uci of quiet) markQuiet(uci, orientation);
+    const beside = own && own.best && asked.uci === undefined && arrows.length > 0, plain = state.arrows === 'plain';
+    if (beside && plain) for (const a of arrows) if (!a.strong) markQuiet(a.uci, orientation);
     // The likely reply lies under the main mark too. When it takes the piece that just moved, only its line is drawn, on top.
     const next = asked.uci === undefined && !now.stale ? likelyReply(state) : null;
     const takes = next && own && next.uci.slice(2, 4) === own.uci.slice(2, 4);
     if (next && !takes) markReply(next.uci, orientation, true);
-    if (own) markMove(own.uci, orientation, own.best ? MARK.accent : MARK.white, false);
+    const others = beside ? () => { for (const l of lanesFor(own.uci, orientation)) if (!plain || l.strong) markOther(l); } : null;
+    if (own) markMove(own.uci, orientation, own.best ? MARK.accent : own.colour || MARK.white, false, others);
     if (takes) markReply(next.uci, orientation, false);
   }
 
@@ -718,23 +767,50 @@ export function createUI(root) {
   }
 
   // The tags on the strip. A move that is the same as the best one gets a small tick in place of its name.
-  let quiet = [];      // the moves that differ, each once, for the thin marks on the board
-  function readOthers() { quiet = [...new Set(otherTags(state).filter((t) => !t.same).map((t) => t.uci))]; }
+  let arrows = [];     // the moves that differ, each once, for the marks on the board
+  let lanes = null, laneKey = '';
+  function readOthers() { arrows = otherArrows(state); lanes = null; }
+  // The arrows with their place on the board. Kept until the moves change, a camera frame only projects them.
+  function lanesFor(main, orientation) {
+    const key = `${main} ${orientation} ${state.arrows}`;
+    if (lanes && laneKey === key) return lanes;
+    laneKey = key;
+    const by = new Map(arrows.map((a) => [a.uci, a])), plain = state.arrows === 'plain';
+    lanes = arrowLanes(main, arrows.filter((a) => !plain || a.strong).map((a) => a.uci), orientation);
+    for (const l of lanes) {
+      const a = by.get(l.uci);
+      l.strong = a.strong;
+      l.colours = plain ? [MARK.white] : a.ids.map((id) => rgbOf(engineColour(id)));
+    }
+    lanes.sort((a, b) => a.strong - b.strong);       // the stronger one on top of the others
+    return lanes;
+  }
+  // The colour of a move in focus that came from another engine, null for one of the picked engine's own.
+  function colourOf(uci) {
+    const a = state.arrows === 'plain' ? null : arrows.find((x) => x.uci === uci);
+    return a ? rgbOf(engineColour(a.ids[0])) : null;
+  }
   function drawOthers() {
     const list = otherTags(state);
     show(others, list.length > 0 && !now.full);
     setClass(panel, 'tagged', list.length > 0 && !now.full);
+    setClass(others, 'tight', list.length > 2 && (state.arrows !== 'plain' || list.some((o) => o.strong)));
     tags.forEach((t, i) => {
       const o = list[i];
       show(t.b, !!o);
       if (!o) return;
       setText(t.name, o.name);
       setText(t.san, o.same ? '' : o.san || o.uci);
+      setText(t.more, o.strong ? 'stronger' : '');
+      // the dot has the colour of the arrow. An engine that agrees has no arrow, so it has no dot either
+      const colour = o.same || state.arrows === 'plain' ? '' : engineColour(o.id);
+      show(t.dot, !!colour);
+      if (t.colour !== colour) { t.colour = colour; t.dot.style.background = colour; }
       setClass(t.b, 'same', o.same);
       const on = !o.same && state.selectedUci === o.uci;
       setClass(t.b, 'on', on);
       t.b.setAttribute('aria-pressed', String(on));
-      t.b.setAttribute('aria-label', o.same ? `${o.name} plays the same move` : `${o.name} plays ${o.san || o.uci}`);
+      t.b.setAttribute('aria-label', o.same ? `${o.name} plays the same move` : `${o.name} plays ${o.san || o.uci}${o.strong ? ', a stronger move' : ''}`);
     });
   }
   function drawRating() {
@@ -746,7 +822,10 @@ export function createUI(root) {
   let ticksKey = '';
   function drawTicks() {
     setLever(othersBtn, !!state.othersOn);
+    setLever(strongBtn, !!state.strongerOn);
     show(ticks, !!state.othersOn);
+    show(look, !!state.othersOn);
+    for (const l of looks) { setClass(l.b, 'on', state.arrows === l.id); l.b.setAttribute('aria-pressed', String(state.arrows === l.id)); }
     if (!state.othersOn) return;
     const list = (state.engines || []).filter((e) => e.id !== state.settings.engineId), key = list.map((e) => `${e.id}=${e.short || e.name}`).join('|');
     if (key !== ticksKey) {
@@ -953,7 +1032,7 @@ export function createUI(root) {
       const settingsIn = 'settings' in patch;
       const position = has('fen', 'suggestion', 'orientation');
       const board = position || has('squares', 'phase', 'selectedUci');
-      const othersIn = has('others', 'othersOn');
+      const othersIn = has('others', 'othersOn', 'arrows', 'stronger', 'strongerOn');
       const replyIn = has('replies', 'replyOn');
       const moves = othersIn || has('fen', 'suggestion', 'selectedUci', 'turn', 'orientation');
       const line = moves || has('lineTree');
@@ -971,7 +1050,7 @@ export function createUI(root) {
       const flashIn = has('flash');
       const moved = has('fen');
       const rateIn = has('replyOn', 'oppRating');
-      const ticksIn = has('othersOn', 'othersPick');
+      const ticksIn = has('othersOn', 'othersPick', 'arrows', 'strongerOn');
       Object.assign(state, patch, settingsIn ? { settings: { ...state.settings, ...patch.settings } } : null);
       if (board || moves) { asked.uci = undefined; asked.orientation = undefined; asked.others = null; }
       if (tagsIn) readOthers();

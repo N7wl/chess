@@ -146,6 +146,17 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 .tagged .ch-strip { border-top: 0; border-radius: 0 0 14px 14px; }
 .ch-tag { display: flex; align-items: center; gap: 5px; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid transparent; border-radius: 9px; font: 400 13px/1 var(--font); white-space: nowrap; color: var(--quiet); }
 .ch-tag b { font-weight: 600; color: var(--soft); }
+/* the colour of its arrow on the board, a small dot. The words stay grey. */
+.ch-tag i { flex: none; width: 7px; height: 7px; border-radius: 50%; }
+:root[data-theme=light] .ch-tag i { box-shadow: 0 0 0 1px rgba(11, 18, 32, .3); }
+.ch-tag em { font-style: normal; color: var(--soft); }
+.ch-tag em:empty { display: none; }
+/* three tags with dots, or with the extra word, are too long for a small phone, so they move closer and a long name is cut */
+.ch-others.tight { gap: 0; padding: 3px 4px; }
+.ch-others.tight .ch-tag { gap: 4px; padding: 0 6px; font-size: 12px; letter-spacing: -.01em; }
+.ch-others.tight .ch-tag span { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.ch-others.tight .ch-tag :is(b, em) { flex: none; }
+.stale .ch-tag i { opacity: .5; }
 .ch-tag.same::after {
   content: ''; width: 12px; height: 12px; background: currentColor;
   -webkit-mask: var(--tick) center / contain no-repeat; mask: var(--tick) center / contain no-repeat;
@@ -266,6 +277,8 @@ body { position: fixed; inset: 0; width: 100%; font-family: var(--font); }
 .ch-ticks { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 12px; }
 .ch-tick { height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; font: 400 13px/1 var(--font); color: var(--soft); }
 .ch-tick.on { border-color: var(--line-2); background: var(--fill-2); font-weight: 500; color: var(--text); }
+.ch-look { display: flex; align-items: center; gap: 8px; padding: 0 16px 12px; font-size: 13px; color: var(--soft); }
+.ch-look span { margin-right: auto; }
 .ch-tick:disabled { opacity: .45; cursor: default; }
 .ch-small { margin-top: 14px; padding: 0 16px; font-size: 13px; line-height: 1.4; color: var(--quiet); }
 .ch-tool + .ch-small { margin-top: 0; padding-top: 14px; border-top: 1px solid var(--line); }

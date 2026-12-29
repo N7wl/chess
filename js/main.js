@@ -69,7 +69,7 @@ const secondReader = twoReaders ? createSecondReader({
   readA: (board) => (oneLook ??= createTracker()).readNow(board),
 }) : null;
 const hook = debug ? {
-  log: [], shown: [], others: [], replies: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
+  log: [], shown: [], others: [], replies: [], stronger: [], errors: [], boot: { t0: now() }, screen: {}, overlays: [], overlayCalls: 0, states: [], frame: -1, frames: [],
   work: [], cam: { callbacks: 0, first: null, last: null },     // the cost of every frame, and how many pictures the camera handed over
   state: () => ({ ...controller?.state(), tracker: tracker.state(), camera: cameraInfo(), engines: engineInfo(), notes: { ...notes }, second: secondReader ? { ...secondReader.stats(), reader: learned.info() } : null }),
   timings: () => ({ meter: meter.snapshot(), moves: controller?.timings() ?? [] }),
@@ -109,11 +109,12 @@ if (hook) {
     ...(realUi.setOverlay && { setOverlay(o) { realUi.setOverlay(o); if (o && 'corners' in o) noteOverlay(o.corners); } }),
     set(patch) {
       realUi.set(patch);
-      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick', 'replies', 'replyOn', 'oppRating']) if (k in patch) hook.screen[k] = patch[k];
+      for (const k of ['cameraStatus', 'message', 'phase', 'loading', 'boardFound', 'offlineReady', 'gameOver', 'engines', 'reading', 'readProblem', 'squares', 'turnGuessed', 'theme', 'turn', 'orientation', 'score', 'flash', 'winBar', 'others', 'othersOn', 'othersPick', 'arrows', 'stronger', 'strongerOn', 'replies', 'replyOn', 'oppRating']) if (k in patch) hook.screen[k] = patch[k];
       if ('corners' in patch && !realUi.setOverlay) noteOverlay(patch.corners);
       if ('preview' in patch) hook.screen.preview = !!patch.preview;
       for (const k of ['phase', 'reading', 'readProblem', 'boardFound', 'turnGuessed']) if (k in patch) { keep(hook.states, { at: now(), frame: hook.frame, [k]: patch[k] }); }
       if (patch.others) keep(hook.others, { at: now(), frame: hook.frame, ids: patch.others.map((o) => o.id), ucis: patch.others.map((o) => o.uci) });
+      if (patch.stronger) keep(hook.stronger, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, best: controller?.state().suggestion?.moves[0] ?? null, move: patch.stronger });
       if (patch.replies) keep(hook.replies, { at: now(), frame: hook.frame, fen: controller?.state().fen ?? null, list: patch.replies });
       if ('fen' in patch || 'suggestion' in patch) {
         const s = patch.suggestion;
@@ -280,6 +281,11 @@ function setReply() {
   brain.setReply(replyOn ? oppRating : null);
   loader.setOthers(setOthers());
 }
+
+// "Stronger move": Stockfish's best move when it is clearly better than the marked one. It is read from the check that runs
+// anyway, so it loads nothing and searches nothing. ?stronger=0 or ?stronger=1 sets it for one visit, for tests.
+const strongerAsked = params.get('stronger');
+const strongerOn = strongerAsked != null ? strongerAsked !== '0' : store.get('stronger');
 
 function drawPicker() {
   const states = loader.states();
@@ -580,6 +586,8 @@ ui.on('setOthers', (ids) => {
   store.set('otherEngines', othersTicked);
   loader.setOthers(setOthers());
 });
+ui.on('setArrows', (look) => store.set('arrows', look === 'plain' ? 'plain' : 'coloured'));
+ui.on('toggleStronger', (on) => { store.set('stronger', !!on); brain.setStronger(!!on); });
 ui.on('toggleReply', (on) => { replyOn = !!on; store.set('reply', replyOn); setReply(); });
 ui.on('setOppRating', (n) => { if (store.set('oppRating', n)) { oppRating = n; setReply(); } });
 ui.on('setTheme', (theme) => store.set('theme', theme === 'light' ? 'light' : 'dark'));
@@ -590,8 +598,9 @@ ui.on('setLevel', (level) => {
 });
 ui.on('recalibrate', fresh);
 ui.on('switchCamera', switchCamera);
-ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme') });
+ui.set({ cameraStatus: 'off', speak: store.get('speak'), winBar: store.get('winBar'), theme: store.get('theme'), arrows: store.get('arrows'), strongerOn });
 setOthers();
+brain.setStronger(strongerOn);
 if (replyOn) setReply(); else ui.set({ oppRating });
 drawPicker();
 if (hook) {

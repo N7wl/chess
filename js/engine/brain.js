@@ -12,6 +12,9 @@
 // Other engines (setOthers, off by default) say what they would play in the position on the board. They are asked
 // after the picked engine has its answer, never before, and they never touch the table or the shown moves.
 //
+// The stronger move (setStronger, off until asked for) is Stockfish's best move when it is clearly better than the marked one
+// (core/stronger.js). It is read from the lines that are there already, no search is made for it.
+//
 // The likely reply (setReply, off by default) is the move the other side will most likely play. The human net is asked
 // as a player of that side's rating. The same answer orders the think-ahead, which would have asked the net about these
 // positions anyway, so with a human net picked it costs no extra work. Without the net, or for a very strong opponent,
@@ -22,6 +25,7 @@ import { search as miniSearch } from './mini/index.js';
 import { rankMoves } from './likely.js';
 import { quickSafe } from './safety.js';
 import { MAX_OTHERS } from './registry.js';
+import { isStronger } from '../core/stronger.js';
 
 /** Up to this rating the other side is imitated by the human net, above it plays Stockfish's best reply. */
 export const REPLY_NET_MAX = 2400;
@@ -206,7 +210,7 @@ const collection = (c) => (!c ? [] : c instanceof Map ? [...c] : Array.isArray(c
 export function createBrain({ sfPool, netEngines, proposers, spares, now = () => performance.now(), options, helpers } = {}) {
   const opt = { ...DEFAULTS, ...options };
   const help = { ...HELPERS, ...helpers };
-  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set(), reply: new Set() };
+  const listeners = { suggestion: new Set(), stats: new Set(), score: new Set(), others: new Set(), reply: new Set(), stronger: new Set() };
   const table = new Map(); // key -> entry
   const noMoves = new Set(); // keys where the game is over
   const tasks = new Set();
@@ -224,6 +228,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
   let othersRun = 0;
   let reply = null; // the rating of the other side while its likely reply is wanted, or null
   let replyRun = 0;
+  let stronger = false; // is a clearly stronger move of Stockfish wanted
   let lookupMs = 0;
   let disposed = false;
 
@@ -558,7 +563,22 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     pick(entry);
     if (entry.moves.length) emit('suggestion', suggestion(entry.moves, stage, cur.t0));
     emit('score', { fen: cur.fen, ...entry.best });
+    tellStronger(cur, entry);
     replySoon(cur);
+  }
+
+  /** Emits 'stronger' { fen, move } when Stockfish's best move is clearly better than the marked one, move null when it no longer is. */
+  function tellStronger(pos, entry) {
+    if (!stronger || !entry?.moves.length || !pos.myTurn) return;
+    const main = entry.moves[0];
+    const top = entry.lines.reduce((a, b) => (scoreOf(b) > scoreOf(a) ? b : a));
+    const yes = top.uci !== main.uci && isStronger(score(top), score(main), { depth: entry.depth, engineId: settings.engineId });
+    const move = yes ? { id: 'stockfish', uci: top.uci, san: entry.san.get(top.uci), ...score(top), pv: top.pv?.length ? [...top.pv] : [top.uci] } : null;
+    const key = move && JSON.stringify(move);
+    if (key === (pos.strongKey ?? null)) return;
+    pos.strongKey = key;
+    pos.strong = move;
+    emit('stronger', { fen: pos.fen, move });
   }
 
   // ---- what the other engines would play in the position on the board
@@ -671,7 +691,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
     if (pos.myTurn) {
       const entry = table.get(pos.key);
       if (!entry || entry.asked < opt.fastDepth) return; // publish() comes back when the main answer is there
-      items = [...entry.moves, ...(pos.said ?? []).filter((o) => !entry.moves.some((m) => m.uci === o.uci))]
+      items = [...entry.moves, ...[...(pos.said ?? []), ...(pos.strong ? [pos.strong] : [])].filter((o, i, all) => !entry.moves.some((m) => m.uci === o.uci) && all.findIndex((x) => x.uci === o.uci) === i)]
         .map((m) => ({ after: m.uci, pv: m.pv }));
     } else {
       const line = pos.from && table.get(posKey(pos.from.fen))?.lines.find((l) => l.uci === pos.from.uci);
@@ -855,6 +875,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
         if (moves?.length) emit('suggestion', suggestion(moves, 'fast', pos.t0));
       } else if (pos.announce) publish(have, 'table');
       if (!live()) return;
+      tellStronger(pos, have);
       topUp(have);
     }
     // Drop running searches and net questions that the new position cannot use.
@@ -989,6 +1010,16 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       if (cur) replySoon(cur);
     },
 
+    /** Is a clearly stronger move of Stockfish wanted (event 'stronger')? Costs no search. */
+    setStronger(on) {
+      if (!!on === stronger) return;
+      stronger = !!on;
+      if (!cur) return;
+      if (stronger) { tellStronger(cur, table.get(cur.key)); return; }
+      if (cur.strong) emit('stronger', { fen: cur.fen, move: null });
+      cur.strong = cur.strongKey = null;
+    },
+
     /** The rating of the other side when its likely reply is wanted (event 'reply'), null for not at all. */
     setReply(rating) {
       const next = Number.isFinite(rating) ? rating : null;
@@ -1078,6 +1109,7 @@ export function createBrain({ sfPool, netEngines, proposers, spares, now = () =>
       listeners.score.clear();
       listeners.others.clear();
       listeners.reply.clear();
+      listeners.stronger.clear();
     },
   };
 }
